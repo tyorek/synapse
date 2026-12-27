@@ -1,0 +1,55 @@
+{
+  "_comment": "Copy to your Synapse data folder as config.json (%LOCALAPPDATA%\\LocalQwenAgent\\config.json on Windows, ~/.local/state/local-qwen-agent/config.json on Linux), or just use the Model / API button in the Synapse window. Never commit a real config.json: it can hold an API key.",
+  "local_llm_example": {
+    "port": 8770,
+    "provider": "ollama",
+    "api_base": "http://127.0.0.1:11434/v1",
+    "model": "qwen3:8b",
+    "temperature": 0.3,
+    "max_tokens": 8192
+  },
+  "lmstudio_example": {
+    "provider": "lmstudio",
+    "api_base": "http://127.0.0.1:1234/v1",
+    "model": "loaded-model-name"
+  },
+  "llama_server_example": {
+    "provider": "llama_server",
+    "api_base": "http://127.0.0.1:8080/v1",
+    "model": "local-model"
+  },
+  "frontier_api_example": {
+    "provider": "xai",
+    "api_base": "https://api.x.ai/v1",
+    "model": "grok-3-mini",
+    "api_key": "",
+    "_comment": "Leave api_key empty and set XAI_API_KEY (or OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENROUTER_API_KEY, SYNAPSE_API_KEY) in the environment instead."
+  },
+  "anthropic_example": {
+    "provider": "anthropic",
+    "api_base": "https://api.anthropic.com/v1",
+    "model": "claude-3-5-haiku-latest"
+  },
+  "custom_openai_compatible_example": {
+    "provider": "custom",
+    "api_base": "http://127.0.0.1:8000/v1",
+    "model": "my-model",
+    "api_key": ""
+  },
+  "legacy_multi_endpoint_example": {
+    "_comment": "Still supported: if provider is not set and endpoints is non-empty, Synapse uses these server roots with failover and health checks.",
+    "endpoints": [
+      {
+        "name": "primary",
+        "url": "http://127.0.0.1:8080",
+        "timeout": 4
+      },
+      {
+        "name": "backup",
+        "url": "http://127.0.0.1:8081",
+        "timeout": 4
+      }
+    ],
+    "model": "local-model"
+  }
+}

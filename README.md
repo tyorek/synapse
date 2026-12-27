@@ -1,8 +1,8 @@
 # Synapse
 
-> Synapse is a local desktop AI assistant for Qwen: a small standard-library Python server that serves a chat UI on 127.0.0.1 and lets a local Qwen model (OpenAI-compatible llama-server) work on the computer it runs on, with web lookup, local interactive page rendering, Office document tools, voice dictation and notes, and guarded GitHub sync.
+> Synapse is a local desktop AI assistant: a small standard-library Python server that serves a chat UI on 127.0.0.1 and lets a local LLM (Ollama, LM Studio, llama-server) or a frontier cloud API (xAI, OpenAI, Anthropic, OpenRouter, or any OpenAI-compatible endpoint) work on the computer it runs on, with web lookup, local interactive page rendering, Office document tools, voice dictation and notes, and guarded GitHub sync.
 
-This repository holds the **Windows all-users build** of Synapse, including the upgrades from December 2026.
+This repository holds the **Windows build** of Synapse, including the upgrades from December 2026.
 
 ## Features
 
@@ -12,6 +12,7 @@ This repository holds the **Windows all-users build** of Synapse, including the 
 - **Office documents.** `office_read`, `office_write_excel`, `office_write_word` and `office_write_pptx` read and write `.xlsx`, `.docx` and `.pptx` files locally (openpyxl, python-docx, python-pptx).
 - **Voice dictation and notes.** A microphone dictation button, read-aloud for replies, and a Dictate / Notes drawer with live dictation into an editable pad, audio note recording, Copy All, Save as `.md` or `.docx`, and Send to Synapse. `save_note` and `list_notes` let the model save and list notes in the user's `Documents\Synapse Notes` folder.
 - **Guarded GitHub sync.** `github_status` and `github_guard_check` are read-only. `github_commit_push` commits and pushes only repos directly inside the workspace `GitHub` folder, runs the sanitization guard (`guard.py`) before committing, and aborts if the guard fails. It never uses `--no-verify`.
+- **Model / API providers.** A **Model / API** button in the top bar opens settings for the provider, Base URL, model, API key, temperature and max tokens, with a Test Connection button that lists the models the server offers. See [Connecting a model](#connecting-a-model).
 - **Stop / override.** Stop phrases and the Stop button cancel the running turn (`stopctl.py`).
 - **All-users install.** Each Windows account gets its own agent port and its own data folder under `%LOCALAPPDATA%\LocalQwenAgent`; one shared relay reaches the model server.
 
@@ -20,6 +21,8 @@ This repository holds the **Windows all-users build** of Synapse, including the 
 | File | What it is |
 |---|---|
 | `local_qwen_agent.py` | The agent server, chat UI, tool loop, approvals and built-in tools |
+| `synapse_providers.py` | Provider presets, Base URL normalization, API key handling and the Anthropic Messages API adapter |
+| `config.example.json` | Example `config.json` files for a local LLM, frontier APIs, a custom endpoint and legacy multi-endpoint failover |
 | `synapse_extras.py` | Web, render, Office, notes and GitHub tools (imported by `local_qwen_agent.py`) |
 | `stopctl.py` | Stop / override detection and cancellation |
 | `qwen_tunnel.py` | Local relay on 127.0.0.1:18080 that forwards to the model server over SSH |
@@ -31,10 +34,48 @@ This repository holds the **Windows all-users build** of Synapse, including the 
 ## Setup notes
 
 - Install into `C:\ProgramData\Synapse` with a Python 3 runtime in `C:\ProgramData\Synapse\python`. For the Office tools run `python -m pip install openpyxl python-docx python-pptx` with that Python.
-- Model endpoints are read from each account's `config.json`; none are hard-coded. Addresses in `qwen_tunnel.py` and the default supervisor URL (`192.0.2.x`, documentation examples) must be changed to your own, or set `SYNAPSE_SUPERVISOR_URL`.
+- The model provider is read from each account's `config.json` (see [Connecting a model](#connecting-a-model)); none are hard-coded. Addresses in `qwen_tunnel.py` and the default supervisor URL (`192.0.2.x`, documentation examples) must be changed to your own, or set `SYNAPSE_SUPERVISOR_URL`.
 - In `synapse-launch.ps1`, set `$RelayOwner` to the account that runs the shared relay.
 - The `@grok` callout and the training-trace / RAG hooks talk to a supervisor service and are optional; without it they fail quietly.
 - The GitHub tools expect a workspace folder named `Grok workspace` containing `GitHub\` clones and the local `github-sync` guard.
+
+## Connecting a model
+
+Synapse talks to any local LLM server with an OpenAI-compatible API, and to the xAI, OpenAI, OpenRouter and Anthropic APIs. Start it with `python local_qwen_agent.py`, open the Synapse window, and click **Model / API** in the top bar:
+
+1. Pick a **Provider**. The Base URL and a suggested model are filled in.
+2. Paste an **API key** if the provider needs one. The key is stored only in your local `config.json` and is never shown again; the settings page only reports whether a key is saved and its last 4 characters.
+3. Click **Test Connection**. On success the Model field offers the models the server reported.
+4. Click **Save**. The change applies immediately, with no restart.
+
+| Provider | Default Base URL | API key | Environment fallback |
+|---|---|---|---|
+| Ollama | `http://127.0.0.1:11434/v1` | none | |
+| LM Studio | `http://127.0.0.1:1234/v1` | none | |
+| llama-server | `http://127.0.0.1:8080/v1` | none (unless started with `--api-key`) | |
+| xAI (Grok) | `https://api.x.ai/v1` | required | `XAI_API_KEY` |
+| OpenAI | `https://api.openai.com/v1` | required | `OPENAI_API_KEY` |
+| Anthropic (Claude) | `https://api.anthropic.com/v1` | required | `ANTHROPIC_API_KEY` |
+| OpenRouter | `https://openrouter.ai/api/v1` | required | `OPENROUTER_API_KEY` |
+| Custom OpenAI-compatible | your server, e.g. vLLM, Groq, Together, LocalAI or a self-hosted gateway | optional | `SYNAPSE_API_KEY` |
+
+The Base URL can be entered with or without `/v1` (`http://localhost:11434` and `http://localhost:11434/v1` both work). `SYNAPSE_PROVIDER`, `SYNAPSE_API_BASE` and `SYNAPSE_MODEL` set defaults when `config.json` does not.
+
+The same settings can be written by hand in `config.json` in the data folder (`%LOCALAPPDATA%\LocalQwenAgent\config.json` on Windows, `~/.local/state/local-qwen-agent/config.json` on Linux); see `config.example.json`:
+
+```json
+{
+  "provider": "ollama",
+  "api_base": "http://127.0.0.1:11434/v1",
+  "model": "qwen3:8b",
+  "temperature": 0.3,
+  "max_tokens": 8192
+}
+```
+
+For a cloud API, set `"provider": "xai"` (or `openai`, `anthropic`, `openrouter`) and either add `"api_key"` or set the matching environment variable. Anthropic is called through its native Messages API; Synapse translates tool calls and tool results for you. Tool use needs a model that supports tool calling.
+
+Existing installs that use an `endpoints` list (server roots with failover and `/health` checks) keep working unchanged as long as `provider` is not set. Choosing a provider in the settings switches that install to the single-provider setup.
 
 ## Disclaimer
 

@@ -34,6 +34,7 @@ import urllib.parse
 from urllib.parse import urlparse, parse_qs
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import stopctl  # stop / override detection + active cancellation (2026-12-26, /que 1004)
+import synapse_providers  # local LLM / frontier API provider adapters (2026-12-27)
 try:
     import synapse_extras  # /web, render_page, Office tools, notes (2026-12-27)
 except Exception as _e:  # keep Synapse running if extras fail to load
@@ -140,6 +141,25 @@ def set_auto_approve(on):
     write_private(CONF_PATH, json.dumps(cfg, indent=2) + "\n")
     CFG["auto_approve"] = bool(on)
     log("run-on-its-own mode %s" % ("ON" if on else "OFF"))
+
+
+def save_provider_settings(body):
+    """Merge provider settings into config.json atomically and update the live CFG. Returns an error or None."""
+    try:
+        with open(CONF_PATH, encoding="utf-8") as f:
+            disk = json.load(f)
+        if not isinstance(disk, dict):
+            disk = {}
+    except (OSError, ValueError):
+        disk = {k: CFG[k] for k in ("port", "endpoints", "model") if k in CFG}
+    changed, err = synapse_providers.apply_settings(disk, body)
+    if err:
+        return err
+    private_dir(DATA_DIR)
+    write_private(CONF_PATH, json.dumps(disk, indent=2) + "\n")
+    for k in changed:
+        CFG[k] = disk[k]
+    return None
 
 
 # ---------------------------------------------------------------- secrets
@@ -854,6 +874,11 @@ def delete_conv(cid):
 
 # ---------------------------------------------------------------- model
 def pick_endpoint():
+    conn = synapse_providers.resolve(CFG)
+    if conn is not None:
+        if not conn["api_base"]:
+            return None, "no Base URL configured for provider %s (open Model / API settings)" % conn["label"]
+        return {"name": conn["label"], "url": conn["api_base"], "provider": conn["provider"], "conn": conn}, None
     errs = []
     for ep in CFG.get("endpoints", []):
         base = ep["url"].rstrip("/")
@@ -866,26 +891,45 @@ def pick_endpoint():
     return None, "; ".join(errs) or "no endpoints configured"
 
 
+def _model_name():
+    conn = synapse_providers.resolve(CFG)
+    return (conn["label"] if conn else "Qwen")
+
+
 def call_model(messages, tools, c=None, timeout=300):
     ep, err = pick_endpoint()
     if not ep:
-        raise RuntimeError("Cannot reach the Qwen model server (%s)" % err)
+        raise RuntimeError("Cannot reach the model server (%s)" % err)
+    conn = ep.get("conn")
+    who = conn["label"] if conn else "Qwen"
     req_messages = list(messages)
-    body = {"model": CFG["model"], "messages": req_messages, "temperature": 0.3, "max_tokens": 8192}
-    if tools:
-        body["tools"] = tools
-        body["tool_choice"] = "auto"
-    data = json.dumps(body).encode()
+    if conn:
+        if not conn["model"]:
+            raise RuntimeError("No model selected for %s. Open Model / API settings and choose a model." % who)
     busy_since = None
     json_retries = 0
     while True:
         if c is not None and c.get("stop"):
             raise RuntimeError("stopped")
-        req = urllib.request.Request(ep["url"].rstrip("/") + "/v1/chat/completions", data=data,
-                                     headers={"Content-Type": "application/json"})
+        if conn:
+            url, headers, body = synapse_providers.build_request(conn, req_messages, tools)
+        else:
+            url = ep["url"].rstrip("/") + "/v1/chat/completions"
+            headers = {"Content-Type": "application/json"}
+            body = {"model": CFG["model"], "messages": req_messages, "temperature": 0.3, "max_tokens": 8192}
+            if tools:
+                body["tools"] = tools
+                body["tool_choice"] = "auto"
+        data = json.dumps(body).encode()
+        req = urllib.request.Request(url, data=data, headers=headers)
+        key = conn["api_key"] if conn else ""
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 resp = json.loads(r.read().decode("utf-8"))
+                if conn:
+                    resp = synapse_providers.parse_response(conn, resp)
+                if not isinstance(resp, dict) or not resp.get("choices"):
+                    raise RuntimeError("%s returned an unexpected response (no choices)." % who)
                 if c is not None:
                     pt = (resp.get("usage") or {}).get("prompt_tokens")
                     if isinstance(pt, int):
@@ -898,24 +942,23 @@ def call_model(messages, tools, c=None, timeout=300):
             if e.code == 429:
                 busy_since = busy_since or time.time()
                 if time.time() - busy_since > 240:
-                    raise RuntimeError("Qwen stayed busy (HTTP 429) for 4 minutes; it handles one request at a time.")
+                    raise RuntimeError("%s stayed busy (HTTP 429) for 4 minutes; it handles one request at a time." % who)
                 if c is not None:
-                    c["status"] = "Qwen is busy with another request, waiting"
+                    c["status"] = "%s is busy with another request, waiting" % who
                 time.sleep(3)
                 continue
-            err_body = e.read().decode("utf-8", "replace")
+            err_body = synapse_providers.scrub(e.read().decode("utf-8", "replace"), key)
             if e.code == 500 and "Failed to parse tool call arguments as JSON" in err_body and json_retries < 2:
                 json_retries += 1
-                log("Qwen tool-call JSON parse error (retry %d): %s" % (json_retries, err_body[:200]))
+                log("tool-call JSON parse error (retry %d): %s" % (json_retries, err_body[:200]))
                 req_messages.append({"role": "user", "content": "Your previous tool call failed because its JSON arguments were truncated or malformed (likely too large for a single tool call). For large files, write smaller chunks or generate the file with a short script via run_command instead of passing a huge string in write_file."})
-                body["messages"] = req_messages
-                data = json.dumps(body).encode()
                 if c is not None:
                     c["status"] = "Retrying after oversized tool call"
                 continue
-            raise RuntimeError("Qwen returned HTTP %s: %s" % (e.code, err_body[:300]))
+            hint = " Check the API key in Model / API settings." if conn and e.code in (401, 403) else ""
+            raise RuntimeError("%s returned HTTP %s: %s%s" % (who, e.code, err_body[:300], hint))
         except urllib.error.URLError as e:
-            raise RuntimeError("Cannot reach Qwen (%s): %s" % (ep.get("name", ep["url"]), e.reason))
+            raise RuntimeError("Cannot reach %s (%s): %s" % (who, ep.get("name", ep["url"]), synapse_providers.scrub(str(e.reason), key)))
 
 
 def system_prompt():
@@ -1951,9 +1994,30 @@ textarea{flex:1;background:transparent;color:var(--text);border:0;outline:none;r
 .nitem button,.nitem a{padding:6px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--text);cursor:pointer;font:inherit;font-size:13px;text-decoration:none}
 #nrecinfo{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 #nrecinfo audio{height:36px;max-width:100%}
+#modelbtn{padding:6px 12px;border-radius:9px;border:1px solid var(--line);background:var(--panel);color:var(--text);cursor:pointer;font:inherit;font-size:13px}
+#model{max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
+#smodal{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:center;justify-content:center;z-index:80}
+#smodal.open{display:flex}
+.sbox{width:min(560px,94vw);max-height:92vh;overflow:auto;background:#121318;border:1px solid var(--line);border-radius:14px;box-shadow:0 12px 40px rgba(0,0,0,.6)}
+.sbox .nbar{display:flex;align-items:center;gap:8px;padding:10px 14px;border-bottom:1px solid var(--line)}
+.sbox .nbar b{flex:1;font-size:15px}
+.sbody{padding:14px;display:flex;flex-direction:column;gap:10px}
+.sfield{display:flex;flex-direction:column;gap:4px}
+.sfield label{font-size:13px;color:var(--muted)}
+.sfield input,.sfield select{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:9px;padding:9px 11px;font:inherit;font-size:15px;width:100%;box-sizing:border-box}
+.srow{display:flex;gap:10px}
+.srow .sfield{flex:1}
+.skey{display:flex;gap:8px;align-items:center}
+.skey input{flex:1}
+#skeyinfo{font-size:12.5px;color:var(--muted)}
+#sresult{font-size:13.5px;min-height:18px;white-space:pre-wrap}
+#sresult.ok{color:#7fd18b}
+#sresult.bad{color:#f08a80}
+.sactions{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
+.shint{font-size:12.5px;color:var(--muted)}
 </style></head><body>
 <div id="side"><div class="brand"><span class="dot"></span>Synapse</div><button id="newbtn" onclick="newChat()">+ New chat</button><div id="list"></div><div class="sidefoot" id="host"></div></div>
-<div id="main"><div id="hdr"><span id="title"></span><span class="hdrright"><span id="meter" title="Context used by this chat"><span class="ring"></span><span id="mtxt">Context</span></span><label title="On: commands and file writes run without asking. Off: Approve/Decline cards come back. Secret locations stay blocked either way."><input type="checkbox" id="auto" onchange="setAuto(this.checked)"> Run on its own</label><button id="notesbtn" onclick="toggleNotes()" title="Dictate, record audio notes, and open saved notes">&#127908; Dictate / Notes</button><span id="model"></span></span></div>
+<div id="main"><div id="hdr"><span id="title"></span><span class="hdrright"><span id="meter" title="Context used by this chat"><span class="ring"></span><span id="mtxt">Context</span></span><label title="On: commands and file writes run without asking. Off: Approve/Decline cards come back. Secret locations stay blocked either way."><input type="checkbox" id="auto" onchange="setAuto(this.checked)"> Run on its own</label><button id="notesbtn" onclick="toggleNotes()" title="Dictate, record audio notes, and open saved notes">&#127908; Dictate / Notes</button><button id="modelbtn" onclick="openModelSettings()" title="Choose a local LLM or cloud API provider, model and API key">Model / API</button><span id="model" onclick="openModelSettings()" title="Active provider and model"></span></span></div>
 <div id="chat"><div class="wrap" id="wrap"></div></div>
 <div id="composer"><div id="cbox"><textarea id="t" rows="1" placeholder="Message the local agent"></textarea><button class="cbtn" id="mic" onclick="toggleChatMic()" title="Dictate into the message box (click again to stop)" aria-label="Dictate">&#127908;</button><button class="cbtn" id="stop" onclick="stopTurn()" title="Stop the current task">&#9632;</button><button class="cbtn" id="send" onclick="send()" title="Send">&#8593;</button></div><div id="interim"></div><div id="hint"></div></div></div>
 <div id="rdrawer"><div class="rz" id="rrz"></div><div class="rbar"><b id="rtitle"></b><button class="nbtn" onclick="rdFull()">Full screen</button><a class="nbtn" id="rnew" href="#" target="_blank" rel="noopener">Open in browser tab</a><button class="nbtn" onclick="closeRender()">Close</button></div><iframe id="rframe" sandbox="allow-scripts allow-popups allow-forms" title="Rendered page"></iframe></div>
@@ -1969,6 +2033,21 @@ textarea{flex:1;background:transparent;color:var(--text);border:0;outline:none;r
   <div id="nstatus"></div>
   <div style="font-weight:600;margin-top:6px">Saved notes <small id="nfolder" style="color:var(--muted);font-weight:400"></small></div>
   <div id="nlist"></div>
+ </div>
+</div>
+<div id="smodal" role="dialog" aria-modal="true" aria-label="Model and API settings" onclick="if(event.target===this)closeModelSettings()">
+ <div class="sbox">
+  <div class="nbar"><b>Model / API settings</b><button class="nbtn" onclick="closeModelSettings()">Close</button></div>
+  <div class="sbody">
+   <div class="shint" id="smode"></div>
+   <div class="sfield"><label for="sprov">Provider</label><select id="sprov" onchange="presetChanged()"></select></div>
+   <div class="sfield"><label for="sbase">Base URL</label><input id="sbase" spellcheck="false" placeholder="http://127.0.0.1:11434/v1"></div>
+   <div class="sfield"><label for="smodel">Model</label><input id="smodel" list="smodels" spellcheck="false" placeholder="model name"><datalist id="smodels"></datalist></div>
+   <div class="sfield"><label for="skey">API key (leave blank to keep the saved key; local servers usually need none)</label><div class="skey"><input id="skey" type="password" autocomplete="off" spellcheck="false" placeholder=""><button class="nbtn" id="sclear" onclick="clearSavedKey()" style="display:none">Clear saved key</button></div><div id="skeyinfo"></div></div>
+   <div class="srow"><div class="sfield"><label for="stemp">Temperature</label><input id="stemp" type="number" min="0" max="2" step="0.1"></div><div class="sfield"><label for="smaxtok">Max tokens</label><input id="smaxtok" type="number" min="1" step="1"></div></div>
+   <div id="sresult"></div>
+   <div class="sactions"><button class="nbtn" id="stest" onclick="testModelSettings()">Test Connection</button><button class="nbtn primary" id="ssave" onclick="saveModelSettings()">Save</button></div>
+  </div>
  </div>
 </div>
 <script>
@@ -2126,6 +2205,20 @@ function readAloud(btn){const ss=window.speechSynthesis;if(!ss)return;
  speakingBtn=btn;btn.classList.add("on");btn.innerHTML="&#9632; Stop reading";ss.speak(u)}
 document.addEventListener("keydown",function(e){if(e.key==="Escape"){closeRender()}});
 refreshList();refresh();setInterval(refresh,1000);setInterval(refreshList,5000);
+
+// ---- Model / API settings (2026-12-27)
+let SSET=null, SCLEAR=false;
+function sForm(){return {provider:E("sprov").value,api_base:E("sbase").value.trim(),model:E("smodel").value.trim(),api_key:E("skey").value.trim(),temperature:E("stemp").value,max_tokens:E("smaxtok").value}}
+function fillPresets(list){E("sprov").innerHTML='<option value="">Legacy endpoints (config.json)</option>'+list.map(function(p){return '<option value="'+esc(p.id)+'">'+esc(p.label)+'</option>'}).join("")}
+function showKeyInfo(){const k=SSET||{};let t="";if(SCLEAR)t="The saved key will be removed when you save.";else if(k.has_api_key)t="Saved key: "+k.api_key_masked+(k.key_source==="env"?" (from an environment variable)":"");else t="No API key saved.";E("skeyinfo").textContent=t;E("sclear").style.display=(k.has_api_key&&k.key_source!=="env"&&!SCLEAR)?"":"none";E("skey").placeholder=k.has_api_key?"saved "+k.api_key_masked:""}
+async function openModelSettings(){const d=await api("/api/settings");if(d.error){alert(d.error);return}SSET=d;SCLEAR=false;fillPresets(d.presets||[]);E("sprov").value=d.provider||"";E("sbase").value=d.api_base||"";E("smodel").value=d.model||"";E("skey").value="";E("stemp").value=d.temperature;E("smaxtok").value=d.max_tokens;E("smodels").innerHTML="";E("sresult").textContent="";E("sresult").className="";E("smode").textContent=d.mode==="endpoints"?"This install uses the legacy endpoints list in config.json ("+(d.endpoints||[]).map(function(e){return e.url}).join(", ")+"). Pick a provider and save to switch to a single provider.":"Choose a local LLM server or a cloud API account. Changes apply immediately, no restart needed.";showKeyInfo();E("smodal").classList.add("open")}
+function closeModelSettings(){E("smodal").classList.remove("open")}
+function presetChanged(){const id=E("sprov").value;const p=((SSET&&SSET.presets)||[]).find(function(x){return x.id===id});if(!p)return;E("sbase").value=p.api_base||"";E("smodel").placeholder=p.model||"model name (use Test Connection to list models)";if(SSET&&id!==SSET.provider){E("smodel").value=p.model||""}E("smodels").innerHTML="";E("sresult").textContent="";E("skey").value=""}
+function clearSavedKey(){SCLEAR=true;E("skey").value="";showKeyInfo()}
+function sResult(ok,text){E("sresult").className=ok?"ok":"bad";E("sresult").textContent=text}
+async function testModelSettings(){const f=sForm();if(SCLEAR)f.clear_api_key=true;E("stest").disabled=true;sResult(true,"Testing...");try{const r=await api("/api/settings/test",f);if(r.models&&r.models.length){E("smodels").innerHTML=r.models.map(function(m){return '<option value="'+esc(m)+'">'}).join("");if(!E("smodel").value)E("smodel").value=r.models[0]}if(r.ok){sResult(true,"Connected to "+(r.api_base||"the server")+" (HTTP "+r.status+"). "+((r.models&&r.models.length)?r.models.length+" model(s) found; pick one from the Model list.":(r.note||"")))}else{sResult(false,"Connection failed"+(r.status?" (HTTP "+r.status+")":"")+": "+(r.error||"unknown error"))}}catch(e){sResult(false,"Connection failed: "+e)}E("stest").disabled=false}
+async function saveModelSettings(){const f=sForm();if(!f.provider){sResult(false,"Pick a provider first.");return}if(SCLEAR)f.clear_api_key=true;const r=await api("/api/settings",f);if(!r.ok){sResult(false,"Not saved: "+(r.error||"unknown error"));return}SSET=r;SCLEAR=false;E("skey").value="";E("sbase").value=r.api_base||"";E("smodel").value=r.model||"";showKeyInfo();E("model").textContent=r.label||"";sResult(true,"Saved. Now using "+(r.label||"the selected provider")+".");refreshList()}
+document.addEventListener("keydown",function(e){if(e.key==="Escape"&&E("smodal").classList.contains("open"))closeModelSettings()});
 </script></body></html>"""
 
 
@@ -2191,11 +2284,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(200, {"name": q["name"][0], "content": data})
                 return self._send(200, data, ctype.split("/")[0] + "/" + ctype.split("/")[1])
             return self._send(200, {"folder": synapse_extras.notes_dir(), "notes": synapse_extras.list_notes_data()})
+        if u.path == "/api/settings":
+            return self._send(200, synapse_providers.public_settings(CFG))
         if u.path == "/api/chats":
             with LOCK:
                 chats = sorted(CONVS.values(), key=lambda c: c["updated"], reverse=True)
                 return self._send(200, {"host": socket.gethostname(), "os": platform.system() + " " + platform.release(),
-                                        "model": "Qwen " + CFG["model"] + " on the model server", "auto_approve": auto_approve_on(),
+                                        "model": synapse_providers.model_label(CFG), "auto_approve": auto_approve_on(),
                                         "chats": [{"id": c["id"], "title": c["title"], "updated": c["updated"].replace("T", " ")[:16],
                                                    "pending": bool(c.get("pending")), "busy": bool(c["busy"])} for c in chats if c["display"]]})
         if u.path == "/api/chat":
@@ -2246,6 +2341,10 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
         except ValueError:
             body = {}
+        if not isinstance(body, dict):
+            body = {}
+        if path == "/api/settings/test":   # network check; kept outside LOCK so chats are not blocked
+            return self._send(200, synapse_providers.test_from_body(CFG, body))
         with LOCK:
             if synapse_extras and path == "/api/notes/save":
                 content = str(body.get("content") or "")
@@ -2264,7 +2363,14 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/settings":
                 if "auto_approve" in body:
                     set_auto_approve(bool(body.get("auto_approve")))
-                return self._send(200, {"ok": True, "auto_approve": auto_approve_on()})
+                if any(k in body for k in synapse_providers.SETTING_KEYS) or body.get("clear_api_key"):
+                    err = save_provider_settings(body)
+                    if err:
+                        return self._send(400, {"ok": False, "error": err})
+                    log("model provider settings updated: %s" % synapse_providers.model_label(CFG))
+                out = synapse_providers.public_settings(CFG)
+                out.update({"ok": True, "auto_approve": auto_approve_on()})
+                return self._send(200, out)
             if path == "/api/delete":
                 if body.get("id"):
                     delete_conv(body["id"])
@@ -2366,7 +2472,7 @@ def main():
         return
     if "--check" in args:
         ep, err = pick_endpoint()
-        print("Qwen reachable via %s (%s)" % (ep.get("name"), ep["url"]) if ep else "Qwen NOT reachable: %s" % err)
+        print("Model server reachable via %s (%s)" % (ep.get("name"), ep["url"]) if ep else "Model server NOT reachable: %s" % err)
         return
     url = "http://127.0.0.1:%d/" % port
     if not port_alive(port):

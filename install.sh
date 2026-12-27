@@ -32,16 +32,50 @@ for f in local_qwen_agent.py synapse_extras.py synapse_providers.py stopctl.py q
   [ -f "$SRC/$f" ] && cp -f "$SRC/$f" "$DEST/"
 done
 
+office_ok() { "$PY" -c 'import openpyxl, docx, pptx' >/dev/null 2>&1; }
+
+install_office() {
+  # 1) pip, if this Python has it (retry with --break-system-packages on PEP 668 distros
+  #    such as Ubuntu 24.04 / Debian 12 and newer, which refuse plain pip installs).
+  if "$PY" -m pip --version >/dev/null 2>&1; then
+    "$PY" -m pip install --quiet --disable-pip-version-check --user openpyxl python-docx python-pptx >/dev/null 2>&1 ||
+      "$PY" -m pip install --quiet --disable-pip-version-check --user --break-system-packages openpyxl python-docx python-pptx >/dev/null 2>&1 || true
+    office_ok && return 0
+  fi
+  # 2) No pip (or pip could not install): use a temporary virtual environment's pip and
+  #    install into this user's site-packages, which the system python3 reads.
+  if "$PY" -m venv --help >/dev/null 2>&1; then
+    local tmp user_site
+    tmp="$(mktemp -d)"
+    user_site="$("$PY" -c 'import site; print(site.getusersitepackages())')"
+    if "$PY" -m venv "$tmp/venv" >/dev/null 2>&1 && [ -n "$user_site" ]; then
+      "$tmp/venv/bin/pip" install --quiet --disable-pip-version-check --target "$user_site" openpyxl python-docx python-pptx >/dev/null 2>&1 || true
+    fi
+    rm -rf "$tmp"
+    office_ok && return 0
+  fi
+  return 1
+}
+
 if [ "$NODEPS" -eq 0 ]; then
-  echo "Installing Office packages (openpyxl, python-docx, python-pptx)..."
-  "$PY" -m pip install --quiet --disable-pip-version-check --user openpyxl python-docx python-pptx \
-    || echo "Warning: Office packages could not be installed; the Office tools will report that they are missing." >&2
+  if office_ok; then
+    echo "Office packages (openpyxl, python-docx, python-pptx) are already installed."
+  else
+    echo "Installing Office packages (openpyxl, python-docx, python-pptx)..."
+    if install_office; then
+      echo "Office packages installed."
+    else
+      echo "Warning: Office packages could not be installed; the Office tools will report that they are missing." >&2
+      echo "         Install them with your package manager (for example: sudo apt install python3-openpyxl python3-docx python3-pip," >&2
+      echo "         then python3 -m pip install --user --break-system-packages python-pptx) or rerun with --no-deps." >&2
+    fi
+  fi
 fi
 
 mkdir -p "$HOME/.local/bin"
 cat > "$HOME/.local/bin/synapse" <<EOF
 #!/usr/bin/env bash
-exec "$PY" "$DEST/local_qwen_agent.py" "$@"
+exec "$PY" "$DEST/local_qwen_agent.py" "\$@"
 EOF
 chmod +x "$HOME/.local/bin/synapse"
 

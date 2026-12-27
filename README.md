@@ -2,7 +2,7 @@
 
 > Synapse is a local desktop AI assistant: a small standard-library Python server that serves a chat UI on 127.0.0.1 and lets a local LLM (Ollama, LM Studio, llama-server) or a frontier cloud API (xAI, OpenAI, Anthropic, OpenRouter, or any OpenAI-compatible endpoint) work on the computer it runs on, with web lookup, local interactive page rendering, Office document tools, voice dictation and notes, and guarded GitHub sync.
 
-This repository holds the **Windows build** of Synapse, including the upgrades from December 2026.
+This repository holds the **Windows and Linux builds** of Synapse, including the upgrades from December 2026.
 
 ## Download & Install
 
@@ -16,7 +16,13 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 `install.ps1` copies Synapse into `%LOCALAPPDATA%\Synapse`, installs the Office packages for your user, and adds a Start Menu shortcut. Use `-Python <path>` if Python is not on PATH, `-NoDeps` to skip the Office packages, and `-Launch` to start Synapse afterwards.
 
-**Linux, from source.** Clone this repository and run `bash install.sh` (add `--launch` to start it). It installs into `~/.local/share/synapse`, adds a `synapse` command in `~/.local/bin`, and adds an application-menu entry.
+**Linux, from source.** Install Python 3.9 or later, clone this repository, and run:
+
+```bash
+bash install.sh
+```
+
+`install.sh` copies Synapse into `~/.local/share/synapse`, adds a `synapse` command in `~/.local/bin`, and adds an application-menu entry. Add `--launch` to start Synapse afterwards, and `--no-deps` to skip the Office packages. It installs openpyxl, python-docx and python-pptx for your user with pip; if pip is missing or the distribution blocks system-wide pip installs (PEP 668, for example Ubuntu 24.04 and Linux Mint 22), it retries with `--break-system-packages` and then with a temporary virtual environment that installs into `~/.local/lib/python3.x/site-packages`. Start Synapse with `synapse` (make sure `~/.local/bin` is on `PATH`), from the application menu, or with `python3 ~/.local/share/synapse/local_qwen_agent.py`, then open `http://127.0.0.1:8770`. Linux settings, chats and renders live in `~/.local/state/local-qwen-agent/`. Notes are saved in your Documents folder under `Synapse Notes`; if Documents is synced by Nextcloud to `~/Nextcloud/Documents`, that folder is used.
 
 After Synapse opens, click **Model / API** in the top bar to connect a local LLM (Ollama, LM Studio, llama-server) or a cloud API (xAI, OpenAI, Anthropic, OpenRouter, or any OpenAI-compatible endpoint). See [Connecting a model](#connecting-a-model).
 
@@ -26,7 +32,7 @@ After Synapse opens, click **Model / API** in the top bar to connect a local LLM
 - **Web lookup (`/web`).** `web_search` (DuckDuckGo, Bing fallback) and `fetch_url`, limited to public http(s) sites on ports 80/443; local and private addresses are refused.
 - **Interactive pages.** `render_page` and `list_renders` show self-contained HTML pages (diagrams, charts, dashboards, maps) as preview cards in the chat, with a fullscreen panel and an open-in-tab link.
 - **Office documents.** `office_read`, `office_write_excel`, `office_write_word` and `office_write_pptx` read and write `.xlsx`, `.docx` and `.pptx` files locally (openpyxl, python-docx, python-pptx).
-- **Voice dictation and notes.** A microphone dictation button, read-aloud for replies, and a Dictate / Notes drawer with live dictation into an editable pad, audio note recording, Copy All, Save as `.md` or `.docx`, and Send to Synapse. `save_note` and `list_notes` let the model save and list notes in the user's `Documents\Synapse Notes` folder.
+- **Voice dictation and notes.** A microphone dictation button, read-aloud for replies, and a Dictate / Notes drawer with live dictation into an editable pad, audio note recording, Copy All, Save as `.md` or `.docx`, and Send to Synapse. `save_note` and `list_notes` let the model save and list notes in the user's `Documents/Synapse Notes` folder.
 - **Guarded GitHub sync.** `github_status` and `github_guard_check` are read-only. `github_commit_push` commits and pushes only repos directly inside the workspace `GitHub` folder, runs the sanitization guard (`guard.py`) before committing, and aborts if the guard fails. It never uses `--no-verify`.
 - **Model / API providers.** A **Model / API** button in the top bar opens settings for the provider, Base URL, model, API key, temperature and max tokens, with a Test Connection button that lists the models the server offers. See [Connecting a model](#connecting-a-model).
 - **Stop / override.** Stop phrases and the Stop button cancel the running turn (`stopctl.py`).

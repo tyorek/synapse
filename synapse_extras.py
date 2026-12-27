@@ -70,7 +70,31 @@ def documents_dir():
                     return v
         except OSError:
             pass
-    return os.path.join(H.HOME, "Documents")
+    home = H.HOME
+    plain = os.path.join(home, "Documents")
+    # Linux: Nextcloud syncs the real Documents folder to ~/Nextcloud/Documents, while ~/Documents
+    # may be an unused XDG default. Prefer the Nextcloud folder when it holds Synapse Notes or the plain one does not exist.
+    nc = os.path.join(home, "Nextcloud", "Documents")
+    if os.path.isdir(nc) and (os.path.isdir(os.path.join(nc, "Synapse Notes")) or not os.path.isdir(plain)):
+        return nc
+    xdg = _xdg_documents_dir()
+    if xdg and os.path.isdir(xdg):
+        return xdg
+    return plain
+
+
+def _xdg_documents_dir():
+    cfg = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(H.HOME, ".config"), "user-dirs.dirs")
+    try:
+        with open(cfg, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("XDG_DOCUMENTS_DIR="):
+                    v = line.split("=", 1)[1].strip().strip('"')
+                    return v.replace("$HOME", H.HOME) if v else None
+    except OSError:
+        pass
+    return None
 
 
 def notes_dir():

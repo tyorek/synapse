@@ -27,7 +27,7 @@ fi
 echo "Using Python: $PY"
 
 mkdir -p "$DEST"
-for f in local_qwen_agent.py synapse_extras.py synapse_providers.py stopctl.py qwen_tunnel.py \
+for f in local_qwen_agent.py computer_mcp.py synapse_extras.py synapse_providers.py stopctl.py qwen_tunnel.py \
          proc_owner.py config.example.json LICENSE README.md synapse.png synapse.ico; do
   [ -f "$SRC/$f" ] && cp -f "$SRC/$f" "$DEST/"
 done

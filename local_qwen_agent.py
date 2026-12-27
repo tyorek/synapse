@@ -11,6 +11,8 @@ only; no login for local use.
 Usage: local_qwen_agent.py [--no-browser] [--serve] [--port N] [--stop]
 """
 import hashlib
+import atexit
+import base64
 import datetime
 import getpass
 import json
@@ -542,7 +544,127 @@ def tool_specs():
             "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "reason": {"type": "string", "description": "Short reason, shown to the user if approval is needed."}}, "required": ["command"]}}},
         {"type": "function", "function": {"name": "write_file", "description": "Create or overwrite a text file on this computer. " + ("Runs directly because run-on-its-own mode is on; an overwritten file is backed up first." if auto_approve_on() else "Always needs the user's approval first."),
             "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}, "reason": {"type": "string"}}, "required": ["path", "content"]}}},
-    ] + (synapse_extras.tool_specs() if synapse_extras else [])
+    ] + mcp_tool_specs() + (synapse_extras.tool_specs() if synapse_extras else [])
+
+# ---------------------------------------------------------------- local MCP client (computer control)
+FROZEN = bool(getattr(sys, "frozen", False))
+APP_DIR = os.path.dirname(sys.executable) if FROZEN else os.path.dirname(os.path.abspath(__file__))
+MCP_SERVER = os.path.join(APP_DIR, "computer_mcp.py")
+if FROZEN and not os.path.exists(MCP_SERVER) and getattr(sys, "_MEIPASS", None):
+    MCP_SERVER = os.path.join(sys._MEIPASS, "computer_mcp.py")
+MCP_READ_ACTIONS = {"screenshot", "list_windows", "cursor_position", "wait", "read_image"}
+MCP = {"proc": None, "id": 0, "tools": [], "lock": threading.Lock(), "err": ""}
+
+
+def mcp_enabled():
+    """The built-in computer MCP server (computer_mcp.py) runs on Linux and Windows."""
+    return bool(CFG.get("computer_mcp", True)) and os.path.exists(MCP_SERVER)
+
+
+def mcp_server_command():
+    """Frozen builds (Synapse.exe) have no separate Python, so they re-run themselves with --mcp-server."""
+    if FROZEN:
+        return [sys.executable, "--mcp-server"]
+    return [sys.executable, MCP_SERVER]
+
+
+def _mcp_send(proc, obj):
+    proc.stdin.write((json.dumps(obj) + "\n").encode("utf-8"))
+    proc.stdin.flush()
+
+
+def _mcp_request(proc, method, params=None, timeout=60):
+    MCP["id"] += 1
+    mid = MCP["id"]
+    _mcp_send(proc, {"jsonrpc": "2.0", "id": mid, "method": method, "params": params or {}})
+    deadline = time.time() + timeout
+    while True:
+        line = proc.stdout.readline()
+        if not line:
+            raise RuntimeError("computer MCP server exited")
+        try:
+            msg = json.loads(line.decode("utf-8"))
+        except ValueError:
+            continue
+        if msg.get("id") == mid:
+            if "error" in msg:
+                raise RuntimeError("MCP error: %s" % msg["error"].get("message"))
+            return msg.get("result")
+        if time.time() > deadline:
+            raise RuntimeError("MCP request %s timed out" % method)
+
+
+def mcp_stop():
+    p = MCP.get("proc")
+    if p and p.poll() is None:
+        try:
+            p.stdin.close()
+            p.wait(timeout=3)
+        except Exception:
+            p.kill()
+    MCP["proc"] = None
+
+
+def mcp_start():
+    """Start the local computer MCP server (stdio) and cache its tool list. Caller holds MCP lock."""
+    p = MCP.get("proc")
+    if p and p.poll() is None:
+        return p
+    env = dict(os.environ)
+    if CFG.get("computer_mcp_dry_run"):
+        env["USE_COMPUTER_DRY_RUN"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    kw = {"creationflags": 0x08000000} if IS_WIN else {}  # CREATE_NO_WINDOW: no console flash from pythonw
+    p = subprocess.Popen(mcp_server_command(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, env=env, **kw)
+    _mcp_request(p, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                                  "clientInfo": {"name": "synapse", "version": VERSION}}, timeout=15)
+    _mcp_send(p, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+    res = _mcp_request(p, "tools/list", timeout=15)
+    MCP["tools"] = res.get("tools", [])
+    MCP["proc"] = p
+    log("computer MCP server started pid %d, tools: %s" % (p.pid, ", ".join(t.get("name", "") for t in MCP["tools"])))
+    return p
+
+
+def mcp_tool_specs():
+    if not mcp_enabled():
+        return []
+    with MCP["lock"]:
+        try:
+            mcp_start()
+            MCP["err"] = ""
+        except Exception as e:
+            MCP["err"] = str(e)
+            log("computer MCP server unavailable: %r" % e)
+            mcp_stop()
+            return []
+        out = []
+        for t in MCP["tools"]:
+            out.append({"type": "function", "function": {"name": t["name"], "description": t.get("description", ""),
+                                                        "parameters": t.get("inputSchema") or {"type": "object", "properties": {}}}})
+        return out
+
+
+def mcp_tool_names():
+    return {t.get("name") for t in MCP.get("tools", [])} | ({"use_computer"} if mcp_enabled() else set())
+
+
+def mcp_call(name, args, timeout=90):
+    with MCP["lock"]:
+        for attempt in (1, 2):
+            try:
+                p = mcp_start()
+                res = _mcp_request(p, "tools/call", {"name": name, "arguments": args}, timeout=timeout)
+                text = "\n".join(c.get("text", "") for c in (res or {}).get("content", []) if c.get("type") == "text")
+                if (res or {}).get("isError"):
+                    text = "Tool error: " + text
+                return text or "(no output)"
+            except Exception as e:
+                mcp_stop()
+                if attempt == 2:
+                    return "Tool error: local computer MCP server failed: %s" % e
+atexit.register(mcp_stop)
 
 
 def resolve(path):
@@ -967,7 +1089,7 @@ def system_prompt():
     shellname = ("cmd.exe (Windows cmd syntax; for PowerShell write: powershell -NoProfile -Command \"...\")" if IS_WIN else "bash")
     return ((
         "You are the admin's local assistant running on his own computer %s (%s). You help with work on THIS computer only. "
-        "Tools: list_dir, read_file, search_files, file_info, system_info, run_command, write_file" + (", web_search, fetch_url, render_page, list_renders, office_read, office_write_excel, office_write_word, office_write_pptx, save_note, list_notes, github_status, github_guard_check, github_commit_push. " if synapse_extras else ". ") +
+        "Tools: list_dir, read_file, search_files, file_info, system_info, run_command, write_file" + (", web_search, fetch_url, render_page, list_renders, office_read, office_write_excel, office_write_word, office_write_pptx, save_note, list_notes, github_status, github_guard_check, github_commit_push" if synapse_extras else "") + ((", " + ", ".join(sorted(mcp_tool_names()))) if mcp_enabled() else "") + ". " +
         "Commands run in %s, starting in the home folder %s. "
         + (("Read-only tools and clearly read-only commands run immediately. Run-on-its-own mode is ON: commands that change, delete, or install, and file writes, "
              "also run directly without asking him, so do not ask for permission in chat; just do the work he asked for and then report what you ran and changed. "
@@ -978,6 +1100,20 @@ def system_prompt():
              "Never request administrator/root elevation unless he asked for it; elevation always needs his approval. "))
         + 
         "Secret locations (SSH keys, password stores, browser credential stores, vaults) are blocked; do not try to read them. "
+        + (("use_computer is a local MCP tool that lets you see and operate this desktop. Call it with an action. "
+            "To see the screen use action screenshot (saves a PNG and returns its path plus the list of open windows with positions) "
+            "or list_windows (window titles, app, position, size, which window is active, cursor position, screen size); cursor_position also exists. "
+            "After a screenshot or read_image, the image itself is shown to you in the next message, so look at it and describe what is visually there (windows, layout, colors, icons, game scene), using the OCR text as a supplement for small text. "
+            "Use that OCR text to tell what is on screen: it reads words, labels, numbers, chat and menu text, but it does not describe pictures, icons, colors or layout, and stylized game fonts can be misread. "
+            "For a clearer read of one window use screenshot with target='active' or a region [x,y,w,h]; to read a saved screenshot or any image file use action read_image with path. "
+            "Images the admin pastes or attaches in the chat are shown to you directly, with their OCR text included. "
+            "To act: move (x,y), click / double_click / right_click / middle_click (optional x,y), drag (x,y to to_x,to_y), "
+            "scroll (direction, amount, optional x,y), type (text), key (keys such as enter, ctrl+l, alt+tab, super), "
+            "focus_window (window = title or app substring or id), wait (seconds). Coordinates are screen pixels from the top-left. "
+            "Work in a loop: look (screenshot or list_windows), act, then look again to confirm the result before continuing. "
+            "Prefer run_command, read_file and write_file for file and system work; use use_computer only when the task needs the graphical desktop. "
+            + ("In run-on-its-own mode desktop actions run directly. " if auto_approve_on() else "Desktop actions that click, type, or move windows wait for the admin's approval. "))
+           if mcp_enabled() else "") +
         "Use tools instead of guessing about this machine's files or state, and do not invent file contents or command output. "
         "Keep answers direct and concise, plain technical prose, no lecturing. Today is %s."
         ) % (socket.gethostname(), platform.system() + " " + platform.release(), shellname, HOME, datetime.date.today().isoformat())
@@ -1066,7 +1202,11 @@ def drain_steer(c):
     if not q:
         return 0
     for text in q:
-        c["messages"].append({"role": "user", "content": "Additional message from the admin while you were working (take it into account, adjust the current task if it asks for that):\n" + text,
+        imgs = []
+        if isinstance(text, dict):
+            imgs = text.get("images") or []
+            text = text.get("text", "")
+        c["messages"].append({"role": "user", "content": user_content("Additional message from the admin while you were working (take it into account, adjust the current task if it asks for that):\n" + text, imgs),
                               "_steer": True})
     for d in c["display"]:
         if d.get("queued"):
@@ -1132,9 +1272,70 @@ def disp(c, role, text, **kw):
     c["display"].append(d)
 
 
+# ---------------------------------------------------------------- vision (images sent to Qwen)
+VISION = {"ok": None, "t": 0.0}
+IMAGE_MAX_W = 2560
+
+
+def vision_ok():
+    """True if the local llama-server has the vision projector loaded (cached 5 min)."""
+    if VISION["ok"] is not None and time.time() - VISION["t"] < 300:
+        return VISION["ok"]
+    ok = False
+    for ep in CFG.get("endpoints", []):
+        try:
+            with urllib.request.urlopen(ep["url"].rstrip("/") + "/props", timeout=4) as r:
+                ok = bool((json.loads(r.read().decode()).get("modalities") or {}).get("vision"))
+                break
+        except Exception:
+            continue
+    VISION["ok"], VISION["t"] = ok, time.time()
+    return ok
+
+
+def image_part(path):
+    """OpenAI-style image content part; downscaled to IMAGE_MAX_W and sent as JPEG."""
+    import io
+    from PIL import Image
+    im = Image.open(path).convert("RGB")
+    if im.size[0] > IMAGE_MAX_W:
+        im.thumbnail((IMAGE_MAX_W, IMAGE_MAX_W))
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=85)
+    return {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()}}
+
+
+def user_content(text, paths):
+    if not paths or not vision_ok():
+        return text
+    parts = [{"type": "text", "text": text}]
+    for p in paths:
+        try:
+            parts.append(image_part(p))
+        except Exception as e:
+            log("image attach failed for %s: %r" % (p, e))
+    return parts if len(parts) > 1 else text
+
+
+def tool_image_paths(name, args, result):
+    """Images a use_computer call produced or read, to show to the model."""
+    if name != "use_computer" or not isinstance(result, str):
+        return []
+    action = str(args.get("action") or "").lower()
+    if action == "screenshot":
+        m = re.search(r"Screenshot saved: (.+?\.png) ", result)
+        return [m.group(1)] if m and os.path.isfile(m.group(1)) else []
+    if action == "read_image":
+        m = re.search(r"^Image (.+?) \(\d+x\d+ px\)", result)
+        return [m.group(1)] if m and os.path.isfile(m.group(1)) else []
+    return []
+
 def summarize_args(name, args):
     if name == "run_command":
         return args.get("command", "")
+    if name == "use_computer":
+        rest = ", ".join("%s=%s" % (k, v) for k, v in args.items() if k not in ("action", "reason"))
+        return "use_computer %s%s" % (args.get("action", ""), (" (" + rest + ")") if rest else "")
     if name == "write_file":
         body = args.get("content") or ""
         return "%s (%d chars)%s\n--- content ---\n%s" % (args.get("path", ""), len(body), " [overwrites existing file]" if os.path.exists(resolve(args.get("path"))) else "", body[:1500])
@@ -1182,6 +1383,8 @@ def execute_tool(c, name, args):
             with open(p, "w", encoding="utf-8", newline="") as f:
                 f.write(args.get("content") or "")
             return "Wrote %s (%d chars).%s" % (p, len(args.get("content") or ""), backup)
+        if name in mcp_tool_names():
+            return mcp_call(name, args)
         if synapse_extras and name in synapse_extras.ALL_TOOLS:
             return synapse_extras.execute_tool(name, args)
     except Exception as e:
@@ -1218,6 +1421,13 @@ def check_tool(name, args):
         if is_secret_path(p):
             return False, "BLOCKED: %s is a secret/credential location." % p
         return None, "overwrites an existing file" if os.path.exists(p) else "creates a file"
+    if name in mcp_tool_names():
+        action = str(args.get("action") or "").strip().lower()
+        if not action:
+            return False, "use_computer needs an action."
+        if action in MCP_READ_ACTIONS:
+            return True, None
+        return None, "operates the desktop (%s)" % action
     if synapse_extras and name in synapse_extras.ALL_TOOLS:
         return synapse_extras.check_tool(name, args)
     return False, "Unknown tool: %s" % name
@@ -1225,6 +1435,12 @@ def check_tool(name, args):
 
 def finish_tool(c, tc_id, name, args, result):
     c["messages"].append({"role": "tool", "tool_call_id": tc_id, "content": clip(result, CFG["max_tool_output"])})
+    try:
+        paths = tool_image_paths(name, args, result)
+        if paths and vision_ok():
+            c.setdefault("_pending_images", []).extend(paths)
+    except Exception as e:
+        log("image lookup failed: %r" % e)
     disp(c, "tool", result if len(result) < 2000 else result[:2000] + "\n...", tool=name, call=summarize_args(name, args) if name != "write_file" else args.get("path", ""))
     if name == "render_page" and isinstance(result, str) and result.startswith("RENDER_URL: "):
         m = re.search(r"RENDER_URL: (/renders/[a-z0-9\-]+\.html)", result)
@@ -1482,7 +1698,7 @@ def _after_turn(c):
 def _begin(c, text, images):
     """Start a turn from inside the finishing thread (caller holds LOCK)."""
     fix_dangling(c, "Not run.")
-    c["messages"].append({"role": "user", "content": text})
+    c["messages"].append({"role": "user", "content": user_content(text, images or [])})
     if not any(d.get("role") == "user" and d.get("text") == text for d in c["display"][-3:]):
         disp(c, "user", text)
     c["busy"] = True
@@ -1533,6 +1749,20 @@ def request_stop(c, st=None, source="stop"):
     log("stop (%s) for chat %s: running=%s after=%s" % (source, c["id"], was, c.get("after_stop")))
     return was
 
+
+def flush_images(c):
+    paths = c.pop("_pending_images", [])
+    if not paths:
+        return
+    parts = [{"type": "text", "text": "Image%s from the tool call%s above, for you to look at directly: %s" % (
+        "s" if len(paths) > 1 else "", "s" if len(paths) > 1 else "", ", ".join(paths))}]
+    for p in paths[:3]:
+        try:
+            parts.append(image_part(p))
+        except Exception as e:
+            log("image encode failed for %s: %r" % (p, e))
+    if len(parts) > 1:
+        c["messages"].append({"role": "user", "content": parts, "_steer": True})
 
 def agent_loop(c, steps_done=0, t0=None):
     TURN_CANCEL.c = c.get("cancel")
@@ -1602,6 +1832,7 @@ def agent_loop(c, steps_done=0, t0=None):
             if content:
                 disp(c, "assistant_partial", content)
             paused = process_calls(c, entry["tool_calls"])
+            flush_images(c)
             if paused:
                 c["resume"] = {"steps": steps_done, "t0": t0}
                 _paused = True
@@ -1829,9 +2060,48 @@ def stop_grok_on_supervisor(c):
     log("stop requested during Grok turn in chat %s; its reply will be discarded" % c.get("id"))
 
 
-def start_turn(c, text):
+ATTACH_DIR = os.path.join(DATA_DIR, "attachments")
+
+
+def save_attachments(images):
+    """Save pasted/attached images (data URLs) locally and OCR them. Returns (text to append, saved paths)."""
+    if not images:
+        return "", []
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("computer_mcp_ocr", MCP_SERVER)
+    ocr = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ocr)
+    private_dir(ATTACH_DIR)
+    parts = []
+    saved = []
+    for k, img in enumerate(images[:4]):
+        try:
+            data = img.get("data", "") if isinstance(img, dict) else str(img)
+            if "," in data[:100]:
+                data = data.split(",", 1)[1]
+            raw = base64.b64decode(data)
+            if len(raw) > 25 * 1024 * 1024:
+                parts.append("[Attached image %d was too large (over 25 MB) and was skipped.]" % (k + 1))
+                continue
+            import io
+            from PIL import Image
+            im = Image.open(io.BytesIO(raw))
+            im.load()
+            name = datetime.datetime.now().strftime("attach-%Y%m%d-%H%M%S") + "-%d.png" % (k + 1)
+            path = os.path.join(ATTACH_DIR, name)
+            im.convert("RGBA" if im.mode in ("RGBA", "LA", "P") else "RGB").save(path)
+            if not IS_WIN:
+                os.chmod(path, 0o600)
+            saved.append(path)
+            parts.append("[Attached image %d: %s (%dx%d px)]%s" % (k + 1, path, im.size[0], im.size[1], ocr.ocr_block(path)))
+        except Exception as e:
+            parts.append("[Attached image %d could not be read: %s]" % (k + 1, e))
+    return (("\n\n" + "\n\n".join(parts)) if parts else ""), saved
+
+
+def start_turn(c, text, images=None):
     fix_dangling(c, "Not run.")
-    c["messages"].append({"role": "user", "content": text})
+    c["messages"].append({"role": "user", "content": user_content(text, images or [])})
     disp(c, "user", text)
     if c["title"] == "New chat":
         c["title"] = text.strip().splitlines()[0][:60] or "Chat"
@@ -1848,7 +2118,7 @@ def start_turn(c, text):
     c["turn_tool_calls"] = 0
     c["step_hash"] = None
     c.pop("loop_stop", None)
-    called = grok_callout(text)
+    called = grok_callout(text) if not images else None
     if called is not None:
         c["status"] = "asking Grok"
         save_conv(c)
@@ -1875,7 +2145,9 @@ def resolve_approval(c, approve):
         log("declined %s: %s" % (name, p["summary"].splitlines()[0]))
     finish_tool(c, p["tool_call_id"], name, args, res)
     resume = c.pop("resume", {"steps": 0, "t0": time.time()})
-    if process_calls(c, p["calls"], p["index"] + 1):
+    paused = process_calls(c, p["calls"], p["index"] + 1)
+    flush_images(c)
+    if paused:
         c["resume"] = resume
         save_conv(c)
         return
@@ -1949,7 +2221,7 @@ details.acts summary:before{content:"\25B8";font-size:11px}details.acts[open] su
 #composer{flex:none;padding:6px 20px 18px}
 #cbox{max-width:780px;margin:0 auto;background:var(--panel);border:1px solid #2e2e36;border-radius:24px;padding:10px 10px 10px 18px;display:flex;align-items:flex-end;gap:8px}
 #cbox:focus-within{border-color:#44444f}
-textarea{flex:1;background:transparent;color:var(--text);border:0;outline:none;resize:none;max-height:220px;min-height:26px;padding:4px 0;font:inherit;line-height:1.45}
+.cbtn#clip{font-size:15px}#attach{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0 0 6px 0}#attach .att{position:relative;display:inline-block}#attach img{height:64px;border-radius:6px;border:1px solid #444}#attach a{position:absolute;top:-6px;right:-6px;background:#333;border-radius:50%;padding:0 5px;cursor:pointer}textarea{flex:1;background:transparent;color:var(--text);border:0;outline:none;resize:none;max-height:220px;min-height:26px;padding:4px 0;font:inherit;line-height:1.45}
 .cbtn{width:34px;height:34px;border-radius:50%;border:0;cursor:pointer;display:flex;align-items:center;justify-content:center;flex:none;font-size:16px}
 #send{background:var(--text);color:#111}#send:disabled{opacity:.35;cursor:default}
 #stop{background:#3a2a2a;color:#f0b0b0;display:none}
@@ -2021,7 +2293,7 @@ textarea{flex:1;background:transparent;color:var(--text);border:0;outline:none;r
 <div id="side"><div class="brand"><span class="dot"></span>Synapse</div><button id="newbtn" onclick="newChat()">+ New chat</button><div id="list"></div><div class="sidefoot" id="host"></div></div>
 <div id="main"><div id="hdr"><span id="title"></span><span class="hdrright"><span id="meter" title="Context used by this chat"><span class="ring"></span><span id="mtxt">Context</span></span><label title="On: commands and file writes run without asking. Off: Approve/Decline cards come back. Secret locations stay blocked either way."><input type="checkbox" id="auto" onchange="setAuto(this.checked)"> Run on its own</label><button id="notesbtn" onclick="toggleNotes()" title="Dictate, record audio notes, and open saved notes">&#127908; Dictate / Notes</button><button id="modelbtn" onclick="openModelSettings()" title="Choose a local LLM or cloud API provider, model and API key">Model / API</button><span id="model" onclick="openModelSettings()" title="Active provider and model"></span></span></div>
 <div id="chat"><div class="wrap" id="wrap"></div></div>
-<div id="composer"><div id="cbox"><textarea id="t" rows="1" placeholder="Message the local agent"></textarea><button class="cbtn" id="mic" onclick="toggleChatMic()" title="Dictate into the message box (click again to stop)" aria-label="Dictate">&#127908;</button><button class="cbtn" id="stop" onclick="stopTurn()" title="Stop the current task">&#9632;</button><button class="cbtn" id="send" onclick="send()" title="Send">&#8593;</button></div><div id="interim"></div><div id="hint"></div></div></div>
+<div id="composer"><div id="attach"></div><div id="cbox"><textarea id="t" rows="1" placeholder="Message the local agent (paste or drop an image to attach it)"></textarea><button class="cbtn" id="mic" onclick="toggleChatMic()" title="Dictate into the message box (click again to stop)" aria-label="Dictate">&#127908;</button><button class="cbtn" id="clip" onclick="E('filepick').click()" title="Attach an image">&#128206;</button><input type="file" id="filepick" accept="image/*" multiple style="display:none" onchange="addFiles(this.files);this.value=''"><button class="cbtn" id="stop" onclick="stopTurn()" title="Stop the current task">&#9632;</button><button class="cbtn" id="send" onclick="send()" title="Send">&#8593;</button></div><div id="interim"></div><div id="hint"></div></div></div>
 <div id="rdrawer"><div class="rz" id="rrz"></div><div class="rbar"><b id="rtitle"></b><button class="nbtn" onclick="rdFull()">Full screen</button><a class="nbtn" id="rnew" href="#" target="_blank" rel="noopener">Open in browser tab</a><button class="nbtn" onclick="closeRender()">Close</button></div><iframe id="rframe" sandbox="allow-scripts allow-popups allow-forms" title="Rendered page"></iframe></div>
 <div id="ndrawer" role="dialog" aria-label="Dictate and notes">
  <div class="nbar"><b>Dictate / Notes</b><button class="nbtn" onclick="toggleNotes(false)">Close</button></div>
@@ -2074,7 +2346,7 @@ function md(src){src=(src||"").replace(/\r/g,"");const parts=src.split(/\x60\x60
    fl();para.push(ln)}
   fp();fl();ft()}
  return out}
-const ACTNAMES={run_command:"Ran command",read_file:"Read file",list_dir:"Listed folder",search_files:"Searched files",file_info:"Checked file",system_info:"Checked system info",write_file:"Wrote file",web_search:"Searched the web",fetch_url:"Read web page",render_page:"Rendered page",list_renders:"Listed rendered pages",office_read:"Read Office file",office_write_excel:"Wrote Excel workbook",office_write_word:"Wrote Word document",office_write_pptx:"Wrote PowerPoint",save_note:"Saved note",list_notes:"Listed notes",github_status:"Checked GitHub repos",github_guard_check:"Ran GitHub guard check",github_commit_push:"Committed to GitHub"};
+const ACTNAMES={use_computer:"Used the computer",run_command:"Ran command",read_file:"Read file",list_dir:"Listed folder",search_files:"Searched files",file_info:"Checked file",system_info:"Checked system info",write_file:"Wrote file",web_search:"Searched the web",fetch_url:"Read web page",render_page:"Rendered page",list_renders:"Listed rendered pages",office_read:"Read Office file",office_write_excel:"Wrote Excel workbook",office_write_word:"Wrote Word document",office_write_pptx:"Wrote PowerPoint",save_note:"Saved note",list_notes:"Listed notes",github_status:"Checked GitHub repos",github_guard_check:"Ran GitHub guard check",github_commit_push:"Committed to GitHub"};
 function render(d){const items=d.display;let h="",acts=[],ai=0;
  const flush=()=>{if(!acts.length)return;const k=cur+":"+ai++;const tools=acts.filter(a=>a.role==="tool").length;
   h+='<details class="acts" data-k="'+k+'"'+(openActs[k]?" open":"")+'><summary>'+(tools?tools+" tool step"+(tools>1?"s":""):acts.length+" action"+(acts.length>1?"s":""))+'</summary>'+acts.map(a=>a.role==="tool"?'<div class="act"><div class="an">'+esc(ACTNAMES[a.tool]||a.tool)+'</div>'+(a.call?'<div class="ac">'+esc(a.call)+'</div>':"")+'<pre>'+esc(a.text)+'</pre></div>':'<div class="act"><div class="an">'+esc(a.text)+'</div></div>').join("")+"</details>";acts=[]};
@@ -2112,7 +2384,13 @@ async function refresh(){if(!cur){const d=await api("/api/chats");let saved=null
  document.querySelectorAll("details.acts").forEach(x=>{openActs[x.dataset.k]=x.open});
  E("wrap").innerHTML=render(d);if(atBottom)ch.scrollTop=ch.scrollHeight;}
 function grow(){const t=E("t");t.style.height="auto";t.style.height=Math.min(t.scrollHeight,220)+"px"}
-async function send(){const t=E("t").value.trim();if(!t||!cur)return;const wasBusy=busy;const r=await api("/api/send",{id:cur,text:t});if(r.error){E("hint").textContent=r.error;return}E("t").value="";grow();
+let pendingImgs=[];
+function renderAttach(){E("attach").innerHTML=pendingImgs.map(function(im,i){return '<span class="att"><img src="'+im+'" alt="attachment"><a onclick="pendingImgs.splice('+i+',1);renderAttach()" title="Remove">&#10005;</a></span>'}).join("")+(pendingImgs.length?'<small>Image text is read with OCR and sent to the agent.</small>':"")}
+function addFiles(files){for(const f of files){if(!f.type.startsWith("image/"))continue;const rd=new FileReader();rd.onload=function(){if(pendingImgs.length<4){pendingImgs.push(rd.result);renderAttach()}};rd.readAsDataURL(f)}}
+document.addEventListener("paste",function(e){const fs=[];for(const it of (e.clipboardData||{}).items||[]){if(it.kind==="file"&&it.type.startsWith("image/"))fs.push(it.getAsFile())}if(fs.length){e.preventDefault();addFiles(fs)}});
+document.addEventListener("dragover",function(e){e.preventDefault()});
+document.addEventListener("drop",function(e){e.preventDefault();if(e.dataTransfer&&e.dataTransfer.files.length)addFiles(e.dataTransfer.files)});
+async function send(){const t=E("t").value.trim();if((!t&&!pendingImgs.length)||!cur)return;const imgs=pendingImgs;pendingImgs=[];renderAttach();const wasBusy=busy;const r=await api("/api/send",{id:cur,text:t,images:imgs});if(r.error){E("hint").textContent=r.error;return}E("t").value="";grow();
  E("hint").textContent=r.queued?"Received. The agent will pick it up at its next step.":"";if(r.queued)setTimeout(()=>{if(E("hint").textContent.startsWith("Received"))E("hint").textContent=""},6000);
  lastSig="";await refresh();await refreshList()}
 async function setAuto(on){await api("/api/settings",{auto_approve:on});await refreshList()}
@@ -2382,9 +2660,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(404, {"error": "no such chat"})
             if path == "/api/send":
                 text = (body.get("text") or "").strip()
-                if not text:
+                images = body.get("images") or []
+                if not text and not images:
                     return self._send(400, {"error": "empty"})
-                st = stopctl.parse_stop(text)
+                paths = []
+                if images:
+                    extra, paths = save_attachments(images)
+                    text = (text or "Look at the attached image(s).") + extra
+                st = stopctl.parse_stop(text) if not images else None
                 if st is not None and (c["busy"] or c.get("pending")):
                     disp(c, "user", text)
                     was = request_stop(c, st, "message")
@@ -2403,7 +2686,7 @@ class Handler(BaseHTTPRequestHandler):
                     save_conv(c)
                     return self._send(200, {"ok": True, "queued": False})
                 if c["busy"] or c.get("pending"):
-                    c.setdefault("steer", []).append(text)
+                    c.setdefault("steer", []).append({"text": text, "images": paths} if paths else text)
                     disp(c, "user", text, queued=True)
                     if c["title"] == "New chat":
                         c["title"] = text.splitlines()[0][:60] or "Chat"
@@ -2411,7 +2694,7 @@ class Handler(BaseHTTPRequestHandler):
                     save_conv(c)
                     log("queued mid-task message for chat %s" % c["id"])
                     return self._send(200, {"ok": True, "queued": True})
-                start_turn(c, text)
+                start_turn(c, text, paths)
                 return self._send(200, {"ok": True, "queued": False})
             if path == "/api/approve":
                 if not c.get("pending"):
@@ -2461,6 +2744,18 @@ def main():
     private_dir(DATA_DIR)
     private_dir(CHAT_DIR)
     args = sys.argv[1:]
+    if "--mcp-server" in args:
+        # Frozen build acting as the built-in computer MCP server (stdio JSON-RPC).
+        sys.argv = [sys.argv[0]] + [a for a in args if a != "--mcp-server"]
+        try:
+            import computer_mcp
+        except ImportError:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("computer_mcp", MCP_SERVER)
+            computer_mcp = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(computer_mcp)
+        computer_mcp.main()
+        return
     port = int(CFG.get("port", 8770))
     if "--port" in args:
         port = int(args[args.index("--port") + 1])

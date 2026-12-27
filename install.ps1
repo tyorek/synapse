@@ -48,7 +48,7 @@ if (-not $Python) {
 Write-Host "Using Python: $Python"
 
 New-Item -ItemType Directory -Path $App -Force | Out-Null
-$files = @('local_qwen_agent.py', 'synapse_extras.py', 'synapse_providers.py', 'stopctl.py', 'qwen_tunnel.py',
+$files = @('local_qwen_agent.py', 'computer_mcp.py', 'synapse_extras.py', 'synapse_providers.py', 'stopctl.py', 'qwen_tunnel.py',
            'proc_owner.py', 'synapse-launch.ps1', 'synapse_tray.ps1', 'config.example.json', 'LICENSE', 'README.md')
 foreach ($f in $files) {
   $p = Join-Path $Src $f

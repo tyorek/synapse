@@ -179,7 +179,7 @@ class Cancel:
 
 
 def run_proc(cancel, argv, timeout=None, input=None, cwd=None, env=None, shell=False, text=True,
-             merge_stderr=False, creationflags=0):
+             merge_stderr=False, creationflags=0, start_new_session=True):
     """subprocess.run look-alike that starts its own session and is killed when cancel fires."""
     if cancel is not None:
         cancel.check()
@@ -187,7 +187,7 @@ def run_proc(cancel, argv, timeout=None, input=None, cwd=None, env=None, shell=F
     if IS_WIN:
         kw["creationflags"] = creationflags or getattr(subprocess, "CREATE_NO_WINDOW", 0)
     else:
-        kw["start_new_session"] = True
+        kw["start_new_session"] = start_new_session
     p = subprocess.Popen(argv, shell=shell, cwd=cwd, env=env,
                          stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
                          stdout=subprocess.PIPE,

@@ -782,7 +782,9 @@ def run_shell(cmd, timeout):
     env["NO_COLOR"] = "1"
     kw = {}
     if IS_WIN:
-        full = ["cmd.exe", "/d", "/c", cmd]
+        # Pass a raw command line: a list would be re-quoted by list2cmdline, turning inner " into \"
+        # (which cmd.exe does not understand). /s makes cmd strip only the outer quotes and keep the rest as is.
+        full = 'cmd.exe /d /s /c "' + cmd + '"'
         kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     else:
         full = ["/bin/bash", "-c", cmd]

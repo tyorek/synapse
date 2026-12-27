@@ -4,6 +4,22 @@
 
 This repository holds the **Windows build** of Synapse, including the upgrades from December 2026.
 
+## Download & Install
+
+**Windows, no Python needed (recommended).** Download `Synapse-Setup.exe` from the [latest release](https://github.com/tyorek/synapse/releases/latest) and run it. It installs `Synapse.exe` for your user account into `%LOCALAPPDATA%\Synapse`, adds a Start Menu shortcut, and opens Synapse at `http://127.0.0.1:8770`. If you prefer a portable copy, download `Synapse.exe` from the same release and double-click it; it starts the local server and opens the Synapse window. Both files bundle Python and the Office packages (openpyxl, python-docx, python-pptx).
+
+**Windows, from source.** Install Python 3.9 or later, clone this repository, and run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+`install.ps1` copies Synapse into `%LOCALAPPDATA%\Synapse`, installs the Office packages for your user, and adds a Start Menu shortcut. Use `-Python <path>` if Python is not on PATH, `-NoDeps` to skip the Office packages, and `-Launch` to start Synapse afterwards.
+
+**Linux, from source.** Clone this repository and run `bash install.sh` (add `--launch` to start it). It installs into `~/.local/share/synapse`, adds a `synapse` command in `~/.local/bin`, and adds an application-menu entry.
+
+After Synapse opens, click **Model / API** in the top bar to connect a local LLM (Ollama, LM Studio, llama-server) or a cloud API (xAI, OpenAI, Anthropic, OpenRouter, or any OpenAI-compatible endpoint). See [Connecting a model](#connecting-a-model).
+
 ## Features
 
 - **Local chat with tools.** `list_dir`, `read_file`, `search_files`, `file_info`, `system_info`, `run_command` and `write_file`. Read-only tools and clearly read-only commands run directly; changes wait for approval unless run-on-its-own mode is on. Secret locations (SSH keys, password stores, browser credential stores, vaults) are blocked.
@@ -20,6 +36,8 @@ This repository holds the **Windows build** of Synapse, including the upgrades f
 
 | File | What it is |
 |---|---|
+| `install.ps1` | One-command Windows source installer (per user, into `%LOCALAPPDATA%\Synapse`) |
+| `install.sh` | Linux source installer (per user, into `~/.local/share/synapse`) |
 | `local_qwen_agent.py` | The agent server, chat UI, tool loop, approvals and built-in tools |
 | `synapse_providers.py` | Provider presets, Base URL normalization, API key handling and the Anthropic Messages API adapter |
 | `config.example.json` | Example `config.json` files for a local LLM, frontier APIs, a custom endpoint and legacy multi-endpoint failover |

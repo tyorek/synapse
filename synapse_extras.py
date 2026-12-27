@@ -1088,6 +1088,13 @@ def _git(repo, *args, timeout=60, env=None, stdin=None):
 
 
 def _python():
+    if getattr(sys, "frozen", False):
+        # Packaged build: sys.executable is Synapse.exe, so find a real Python to run guard.py.
+        for name in ("python", "python3", "py"):
+            found = shutil.which(name)
+            if found:
+                return found
+        return "python"
     return sys.executable if getattr(sys, "executable", "") else "python"
 
 

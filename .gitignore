@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.bak*
+*.b64
+*.pem
+*.pfx
+*.p12
+*.key
+config.json
+chats/
+*.log
+renders/

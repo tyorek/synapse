@@ -1,0 +1,2396 @@
+#!/usr/bin/env python3
+"""Local Qwen agent for the admin's desktop / laptop.
+
+Qwen on a local model server (OpenAI-compatible llama-server) does the reasoning. Tools only
+touch this machine. Read-only tools and read-only commands run directly; any
+command that is not clearly read-only, and every file write, waits for the admin's
+approval in the chat. Secret paths are blocked. Chat history is saved locally
+with private permissions. Standard library only. Serves a chat UI on 127.0.0.1
+only; no login for local use.
+
+Usage: local_qwen_agent.py [--no-browser] [--serve] [--port N] [--stop]
+"""
+import hashlib
+import datetime
+import getpass
+import json
+import os
+import platform
+import re
+import secrets
+import shlex
+import shutil
+import socket
+import stat as statmod
+import string
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import urllib.parse
+from urllib.parse import urlparse, parse_qs
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import stopctl  # stop / override detection + active cancellation (2026-12-26, /que 1004)
+try:
+    import synapse_extras  # /web, render_page, Office tools, notes (2026-12-27)
+except Exception as _e:  # keep Synapse running if extras fail to load
+    synapse_extras = None
+    _EXTRAS_ERR = _e
+TURN_CANCEL = threading.local()   # .c = stopctl.Cancel of the turn running on this thread
+
+IS_WIN = os.name == "nt"
+HOME = os.path.expanduser("~")
+VERSION = "1.3"
+
+if IS_WIN:
+    DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.join(HOME, "AppData", "Local")), "LocalQwenAgent")
+else:
+    DATA_DIR = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local", "state")), "local-qwen-agent")
+CONF_PATH = os.path.join(DATA_DIR, "config.json")
+CHAT_DIR = os.path.join(DATA_DIR, "chats")
+LOG_PATH = os.path.join(DATA_DIR, "agent.log")
+
+DEFAULTS = {
+    "port": 8770,
+    "endpoints": [],
+    "model": "qwen4-35b-a3b",
+    "max_steps": 16,
+    "time_budget_s": 420,
+    "history_turns": 12,
+    "command_timeout_s": 90,
+    "max_tool_output": 12000,
+    "auto_approve": True,
+    "context_limit": 262144,
+}
+
+
+def now_iso():
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def private_dir(p):
+    os.makedirs(p, exist_ok=True)
+    if not IS_WIN:
+        try:
+            os.chmod(p, 0o700)
+        except OSError:
+            pass
+
+
+def write_private(path, text):
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+    if not IS_WIN:
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+
+
+def log(msg):
+    try:
+        fd = os.open(LOG_PATH, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (now_iso(), msg))
+    except OSError:
+        pass
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    try:
+        with open(CONF_PATH, encoding="utf-8") as f:
+            cfg.update(json.load(f))
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+CFG = load_config()
+
+
+def auto_approve_on():
+    """Run-on-its-own mode: actions that would ask for approval run directly. Read fresh from config.json each time."""
+    try:
+        with open(CONF_PATH, encoding="utf-8") as f:
+            v = json.load(f).get("auto_approve", True)
+    except (OSError, ValueError, AttributeError):
+        v = CFG.get("auto_approve", True)
+    if isinstance(v, str):
+        return v.strip().lower() not in ("0", "false", "no", "off")
+    return bool(v)
+
+
+def set_auto_approve(on):
+    try:
+        with open(CONF_PATH, encoding="utf-8") as f:
+            cfg = json.load(f)
+        if not isinstance(cfg, dict):
+            cfg = {}
+    except (OSError, ValueError):
+        cfg = {k: CFG[k] for k in ("port", "endpoints", "model") if k in CFG}
+    cfg["auto_approve"] = bool(on)
+    private_dir(DATA_DIR)
+    write_private(CONF_PATH, json.dumps(cfg, indent=2) + "\n")
+    CFG["auto_approve"] = bool(on)
+    log("run-on-its-own mode %s" % ("ON" if on else "OFF"))
+
+
+# ---------------------------------------------------------------- secrets
+SECRET_DIR_NAMES = {
+    ".ssh", ".gnupg", ".password-store", ".aws", ".azure", ".kube", ".docker", ".pki",
+    "keyrings", "credentials", "protect", "vault",
+}
+SECRET_FILE_PATTERNS = [
+    r"^id_(rsa|dsa|ecdsa|ed25519|xmss)(\..*)?$", r"\.pem$", r"\.key$", r"\.pfx$", r"\.p12$",
+    r"\.ppk$", r"\.kdbx?$", r"\.keystore$", r"\.jks$", r"^\.env(\..*)?$", r"^\.?_?netrc$",
+    r"^\.git-credentials$", r"^\.npmrc$", r"^\.pypirc$", r"^\.pgpass$", r"^\.my\.cnf$",
+    r"^\.authinfo(\.gpg)?$", r"^credentials?(\..*)?$", r"^secrets?(\..*)?$", r"^shadow$", r"^gshadow$",
+    r"^sam$", r"^security$", r"^ntds\.dit$", r"^login data( for account)?$", r"^cookies(-journal)?$",
+    r"^web data$", r"^key[34]\.db$", r"^logins\.json$", r"^logins-backup\.json$", r"^cert9\.db$",
+    r"^signons\.sqlite$", r"^wallet\.dat$", r"^cookies\.sqlite$", r"^secring\..*$", r"^private-keys.*$",
+    r"^passwords?(\..*)?$", r"^.*\.cred$", r"^ntuser\.dat.*$", r"^usrclass\.dat.*$", r"^.*token[s]?\.json$",
+]
+SECRET_FILE_RE = [re.compile(p, re.I) for p in SECRET_FILE_PATTERNS]
+SECRET_TEXT_RE = re.compile(
+    r"(\.ssh|\.gnupg|id_rsa|id_ed25519|id_ecdsa|id_dsa|\.kdbx|\.git-credentials|netrc|login data|"
+    r"key[34]\.db|logins\.json|cookies\.sqlite|cookies-journal|/etc/shadow|/etc/gshadow|config[/\\\\]+sam|"
+    r"password-store|\.aws|ntds\.dit|wallet\.dat|credentials|\.kube|\.docker[/\\\\]+config|keyrings|kwallet|"
+    r"\.pem\b|\.pfx\b|\.p12\b|\.ppk\b|\\\\Protect\b|\\\\Vault\b|/environ\b|private[-_ ]key|\\\\Cookies\b|"
+    r"dpapi|lsass)", re.I)
+
+SECRET_CONTENT_RE = [
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", re.I), None),
+    (re.compile(r"\b(AKIA|ASIA)[0-9A-Z]{16}\b"), "[REDACTED AWS KEY]"),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b"), "[REDACTED TOKEN]"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{30,}\b"), "[REDACTED TOKEN]"),
+    (re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b"), "[REDACTED TOKEN]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"), "[REDACTED TOKEN]"),
+    (re.compile(r"(?i)\b(password|passwd|passphrase|secret|api[_-]?key|token)\b(\s*[:=]\s*)(\"[^\"]+\"|'[^']+'|\S+)"), r"\1\2[REDACTED]"),
+]
+
+
+def redact(text):
+    if SECRET_CONTENT_RE[0][0].search(text):
+        return "[BLOCKED: file contains a private key]"
+    for rx, rep in SECRET_CONTENT_RE[1:]:
+        text = rx.sub(rep, text)
+    return text
+
+
+def is_secret_path(path):
+    try:
+        full = os.path.realpath(os.path.abspath(os.path.expanduser(str(path))))
+    except (OSError, ValueError):
+        return True
+    parts = [p.lower() for p in re.split(r"[\\/]+", full) if p]
+    for p in parts:
+        if p in SECRET_DIR_NAMES:
+            return True
+    name = parts[-1] if parts else ""
+    for rx in SECRET_FILE_RE:
+        if rx.match(name):
+            return True
+    low = full.lower().replace("/", "\\")
+    for frag in ("\\microsoft\\credentials", "\\microsoft\\vault", "\\microsoft\\protect"):
+        if frag in low:
+            return True
+    if low.startswith("/proc/") and (low.endswith("/environ") or low.endswith("/mem")):
+        return True
+    return False
+
+
+def mentions_secret(text):
+    t = text or ""
+    if SECRET_TEXT_RE.search(t):
+        return True
+    for tok in re.split(r"[\s\"'|,;()<>]+", t):
+        if not tok:
+            continue
+        base = re.split(r"[\\/]", tok.rstrip("\\/"))[-1]
+        for rx in SECRET_FILE_RE:
+            if rx.match(base) and base.lower() not in ("security",):
+                return True
+        if base.lower() in SECRET_DIR_NAMES:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------- command classification
+LINUX_READ = {
+    "ls", "dir", "cat", "head", "tail", "wc", "file", "stat", "du", "df", "free", "uname", "hostname",
+    "hostnamectl", "uptime", "whoami", "id", "groups", "pwd", "echo", "printf", "date", "cal", "ps",
+    "pgrep", "pidof", "lsblk", "lscpu", "lsusb", "lspci", "lsmem", "findmnt", "lsmod", "which", "type",
+    "whereis", "readlink", "realpath", "basename", "dirname", "grep", "egrep", "fgrep", "rg", "diff",
+    "cmp", "md5sum", "sha1sum", "sha256sum", "sort", "uniq", "cut", "tr", "column", "nl", "tree",
+    "nproc", "arch", "getconf", "locale", "timedatectl", "lsb_release", "ip", "ss", "ping", "dig",
+    "host", "nslookup", "getent", "sensors", "w", "last", "dpkg-query", "apt-cache", "jq", "strings",
+    "tac", "rev", "seq", "true", "nvidia-smi", "acpi", "printenv", "more", "less", "od", "comm",
+    "paste", "join", "expand", "fold", "xrandr", "journalctl", "find", "sed", "awk", "gawk", "git",
+    "systemctl", "dpkg", "pip", "pip3", "flatpak", "snap", "apt", "apt-get", "python", "python3",
+}
+WIN_READ = {
+    "dir", "type", "find", "findstr", "where", "whoami", "hostname", "ver", "vol", "systeminfo",
+    "tasklist", "ipconfig", "getmac", "driverquery", "tree", "fc", "comp", "echo", "more", "sort",
+    "nslookup", "ping", "tracert", "netstat", "query", "chdir", "cd", "path", "set",
+}
+PS_READ = {
+    "get-childitem", "gci", "ls", "dir", "get-content", "gc", "cat", "type", "get-item", "gi",
+    "get-itemproperty", "gp", "get-process", "gps", "ps", "get-service", "gsv", "get-date",
+    "get-location", "pwd", "gl", "get-computerinfo", "get-psdrive", "get-volume", "get-disk",
+    "get-partition", "get-hotfix", "get-command", "gcm", "get-help", "select-string", "sls",
+    "measure-object", "measure", "select-object", "select", "where-object", "where", "?",
+    "sort-object", "sort", "format-table", "ft", "format-list", "fl", "format-wide", "out-string",
+    "write-output", "echo", "get-nettcpconnection", "get-netipaddress", "get-netadapter",
+    "get-netroute", "get-netipconfiguration", "test-path", "test-netconnection", "tnc",
+    "resolve-path", "get-filehash", "get-acl", "get-culture", "get-timezone", "get-host",
+    "get-module", "get-pnpdevice", "get-ciminstance", "gcim", "get-wmiobject", "gwmi",
+    "compare-object", "group-object", "convertto-json", "convertfrom-json", "foreach-object", "%",
+    "get-appxpackage", "get-package", "get-localuser", "hostname", "whoami", "systeminfo",
+    "ipconfig", "tasklist", "driverquery", "ver", "findstr", "get-executionpolicy", "get-winevent",
+    "out-host", "get-counter", "get-uptime",
+}
+ELEVATION_RE = re.compile(
+    r"(^|[\s;&|(])(sudo|sudoedit|doas|pkexec|su|runas|gsudo|gksudo|kdesu|kdesudo)\b|-Verb\s+RunAs|/user:\S*admin",
+    re.I)
+PS_WRITE_RE = re.compile(
+    r"\b(Set-|New-|Remove-|Rename-|Move-|Copy-|Clear-|Start-|Stop-|Restart-|Add-|Install-|Uninstall-|"
+    r"Enable-|Disable-|Invoke-|Out-File|Tee-Object|Export-|Register-|Unregister-|Update-|Reset-)", re.I)
+GIT_READ = {"status", "log", "diff", "show", "branch", "remote", "rev-parse", "describe", "blame",
+            "ls-files", "shortlog", "tag"}
+
+
+def split_segments(cmd):
+    segs, cur, redirs, subst = [], [], [], False
+    q = None
+    i = 0
+    n = len(cmd)
+    while i < n:
+        c = cmd[i]
+        if q:
+            if c == q:
+                q = None
+            elif q == '"' and (cmd.startswith("$", i) or (c == "`" and not IS_WIN) or cmd.startswith("!!", i)):
+                subst = True
+            cur.append(c)
+        else:
+            if c in ("'", '"'):
+                q = c
+                cur.append(c)
+            elif cmd.startswith("||", i) or cmd.startswith("&&", i):
+                segs.append("".join(cur)); cur = []; i += 2; continue
+            elif c in "|;&":
+                segs.append("".join(cur)); cur = []
+            elif c in "<>":
+                j = i + 1
+                while j < n and cmd[j] in ">&":
+                    j += 1
+                while j < n and cmd[j] == " ":
+                    j += 1
+                k = j
+                while k < n and cmd[k] not in " \t|;&<>":
+                    k += 1
+                redirs.append((c, cmd[j:k]))
+                i = k
+                continue
+            elif cmd.startswith("$", i) or (c == "`" and not IS_WIN) or c in "\n\r":
+                subst = True
+                cur.append(c)
+            else:
+                cur.append(c)
+        i += 1
+    segs.append("".join(cur))
+    return [s.strip() for s in segs if s.strip()], redirs, subst
+
+
+def tokenize(seg):
+    try:
+        if IS_WIN:
+            lex = shlex.shlex(seg, posix=False)
+            lex.whitespace_split = True
+            return [t.strip('"') for t in lex]
+        return shlex.split(seg)
+    except ValueError:
+        return seg.split()
+
+
+def unwrap_shell(tokens):
+    if not tokens:
+        return None
+    exe = os.path.basename(tokens[0]).lower()
+    if exe.endswith(".exe"):
+        exe = exe[:-4]
+    low = [t.lower() for t in tokens]
+    if exe in ("bash", "sh", "zsh", "dash") and "-c" in low:
+        k = low.index("-c")
+        return " ".join(tokens[k + 1:])
+    if exe == "cmd" and ("/c" in low or "/k" in low):
+        k = low.index("/c") if "/c" in low else low.index("/k")
+        return " ".join(tokens[k + 1:])
+    if exe in ("powershell", "pwsh"):
+        for flag in ("-command", "-c"):
+            if flag in low:
+                k = low.index(flag)
+                return " ".join(tokens[k + 1:])
+        if len(tokens) > 1 and not all(t.startswith("-") and t.lower() in ("-noprofile", "-nologo", "-noninteractive") for t in tokens[1:]):
+            return "\x00script"
+        return ""
+    return None
+
+
+def segment_readonly(seg, depth=0):
+    toks = tokenize(seg)
+    if not toks:
+        return True, ""
+    inner = unwrap_shell(toks) if depth < 3 else None
+    if inner is not None:
+        if inner == "\x00script":
+            return False, "runs a PowerShell script or encoded command"
+        return command_readonly(inner, depth + 1)
+    while toks and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[0]):
+        toks = toks[1:]
+    if not toks:
+        return True, ""
+    name = os.path.basename(toks[0]).lower()
+    if name.endswith(".exe"):
+        name = name[:-4]
+    args = toks[1:]
+    al = [a.lower() for a in args]
+    if name in ("sudo", "doas", "pkexec", "su", "runas", "gsudo"):
+        return False, "needs administrator/root elevation"
+    if IS_WIN and name in PS_READ and (name not in WIN_READ or "-" in " ".join(args) or name.startswith(("get-", "select", "where", "format", "sort", "measure", "test-"))):
+        if PS_WRITE_RE.search(" ".join(args)):
+            return False, "PowerShell expression contains a cmdlet that changes things"
+        if any(a.startswith("env:") for a in al):
+            return False, "environment variables may hold secrets"
+        if name == "sort" and "/o" in al:
+            return False, "sort /o writes a file"
+        return True, ""
+    if name == "git":
+        sub = al[0] if al else ""
+        if sub in GIT_READ and not any(a in ("-d", "-D", "--delete", "-m", "-f", "--force") for a in args):
+            return True, ""
+        if sub == "config" and any(a in ("--get", "--list", "-l") for a in al):
+            return True, ""
+        return False, "git %s is not a read-only git command" % sub
+    if name == "systemctl":
+        sub = next((a for a in al if not a.startswith("-")), "status")
+        if sub in ("status", "is-active", "is-enabled", "is-failed", "list-units", "list-unit-files",
+                   "list-timers", "show", "cat", "get-default"):
+            return True, ""
+        return False, "systemctl %s changes or is not read-only" % sub
+    if name == "journalctl":
+        if any(a.startswith(("--vacuum", "--rotate", "--flush", "--sync")) for a in al):
+            return False, "journalctl maintenance"
+        return True, ""
+    if name == "find":
+        if any(a in ("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls") for a in al):
+            return False, "find with -delete/-exec"
+        return True, ""
+    if name == "sed":
+        if any(a.startswith("-i") or a == "--in-place" for a in args):
+            return False, "sed -i edits the file"
+        if "-f" in al or "--file" in al or any(re.search(r"(^|[;{}\s])\d*\s*[wW]\s*\S", a) for a in args):
+            return False, "sed script file or w command"
+        return True, ""
+    if name in ("awk", "gawk"):
+        if any("system(" in a or ">" in a or "|" in a for a in args):
+            return False, "awk program that writes or runs commands"
+        return True, ""
+    if name == "dpkg":
+        return (True, "") if al and al[0] in ("-l", "--list", "-s", "--status", "-L", "--listfiles", "-S", "--search") else (False, "dpkg change")
+    if name in ("pip", "pip3"):
+        return (True, "") if al and al[0] in ("list", "show", "freeze") else (False, "pip change")
+    if name in ("flatpak", "snap"):
+        return (True, "") if al and al[0] in ("list", "info", "search") else (False, "%s change" % name)
+    if name in ("apt", "apt-get"):
+        return (True, "") if al and al[0] in ("list", "show", "search", "policy") else (False, "package change")
+    if name == "ip":
+        if any(a in ("add", "del", "delete", "change", "replace", "set", "flush", "append") for a in al):
+            return False, "ip configuration change"
+        return True, ""
+    if name == "xrandr":
+        if any(a.startswith("--") and a not in ("--query", "--verbose", "--listproviders", "--listmonitors", "--current", "--prop", "--properties") for a in al):
+            return False, "xrandr change"
+        return True, ""
+    if name == "nvidia-smi":
+        if any(a in ("-pl", "-lgc", "-rgc", "-pm", "-e", "-r", "--power-limit", "--gpu-reset") for a in al):
+            return False, "nvidia-smi change"
+        return True, ""
+    if name == "date" and not IS_WIN:
+        if any(a in ("-s", "--set") for a in al) or any(not a.startswith(("-", "+")) for a in args):
+            return False, "setting the clock"
+        return True, ""
+    if name == "hostname":
+        if args and not all(a.startswith("-") for a in args):
+            return False, "changing the hostname"
+        return True, ""
+    if name == "hostnamectl":
+        return (True, "") if not al or al[0] in ("status", "show") else (False, "hostnamectl change")
+    if name == "timedatectl":
+        return (True, "") if not al or al[0] in ("status", "show", "list-timezones", "timesync-status") else (False, "timedatectl change")
+    if name == "sort" and any(a in ("-o", "--output") or a.startswith("--output=") for a in al):
+        return False, "sort -o writes a file"
+    if name == "tree" and "-o" in al:
+        return False, "tree -o writes a file"
+    if name == "printenv" and not args:
+        return False, "environment variables may hold secrets"
+    if name in ("python", "python3", "py", "node", "perl", "ruby"):
+        if len(al) == 1 and al[0] in ("--version", "-v", "-v"):
+            return True, ""
+        return False, "running a script or interpreter"
+    if IS_WIN:
+        if name == "set":
+            if not args:
+                return False, "environment variables may hold secrets"
+            return (False, "set assigns a variable") if "=" in " ".join(args) else (True, "")
+        if name in ("date", "time"):
+            return (True, "") if al in ([], ["/t"]) else (False, "setting the clock")
+        if name in ("cd", "chdir", "path"):
+            return (True, "") if not args else (False, "%s changes state" % name)
+        if name == "sort" and "/o" in al:
+            return False, "sort /o writes a file"
+        if name == "net":
+            return (True, "") if al and al[0] in ("view", "user", "statistics", "config", "share") and len(al) <= 2 and not any("=" in a for a in al) else (False, "net command that may change things")
+        if name == "sc":
+            return (True, "") if al and al[0] in ("query", "qc", "queryex") else (False, "sc change")
+        if name == "schtasks":
+            return (True, "") if "/query" in al else (False, "schtasks change")
+        if name == "reg":
+            return (True, "") if al and al[0] == "query" else (False, "registry change")
+        if name == "powercfg":
+            return (True, "") if al and al[0].lstrip("/") in ("list", "l", "query", "q", "getactivescheme", "a", "batteryreport", "energy") else (False, "powercfg change")
+        if name == "wmic":
+            return (True, "") if ("get" in al or "list" in al) and "call" not in al and "delete" not in al and "set" not in al else (False, "wmic change")
+        if name == "netsh":
+            return (True, "") if "show" in al else (False, "netsh change")
+        if name in ("winget", "choco", "scoop"):
+            return (True, "") if al and al[0] in ("list", "search", "show", "info") else (False, "%s change" % name)
+        if name in WIN_READ:
+            return True, ""
+        return False, "'%s' is not on the read-only list" % name
+    if name in LINUX_READ:
+        return True, ""
+    return False, "'%s' is not on the read-only list" % name
+
+
+def command_readonly(cmd, depth=0):
+    if ELEVATION_RE.search(cmd):
+        return False, "needs administrator/root elevation"
+    segs, redirs, subst = split_segments(cmd)
+    if subst:
+        return False, "uses variable or command expansion"
+    for c, target in redirs:
+        t = target.strip('"\'')
+        if c == ">":
+            if t in ("/dev/null", "nul", "NUL", "&1", "&2"):
+                continue
+            return False, "writes to a file (> %s)" % target
+    for s in segs:
+        ok, why = segment_readonly(s, depth)
+        if not ok:
+            return False, why
+    return True, ""
+
+
+# ---------------------------------------------------------------- tools
+def tool_specs():
+    shellname = "cmd.exe" if IS_WIN else "bash"
+    return [
+        {"type": "function", "function": {"name": "list_dir", "description": "List files and folders in a directory on this computer.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Directory path. Defaults to the home folder."},
+                                                             "show_hidden": {"type": "boolean"}}}}},
+        {"type": "function", "function": {"name": "read_file", "description": "Read a text file on this computer. Use start_line/max_lines for large files.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "start_line": {"type": "integer"}, "max_lines": {"type": "integer"}}, "required": ["path"]}}},
+        {"type": "function", "function": {"name": "search_files", "description": "Search for files by name (glob or substring), and optionally for text inside files, under a folder.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Folder to search under. Defaults to home."},
+                                                             "name": {"type": "string", "description": "File name glob like *.log or a substring."},
+                                                             "text": {"type": "string", "description": "Text to find inside files (case-insensitive)."},
+                                                             "max_results": {"type": "integer"}}}}},
+        {"type": "function", "function": {"name": "file_info", "description": "Show size, type, modified time and permissions of a file or folder.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+        {"type": "function", "function": {"name": "system_info", "description": "Show OS, kernel, CPU, memory, disk space, uptime and user for this computer.",
+            "parameters": {"type": "object", "properties": {}}}},
+        {"type": "function", "function": {"name": "run_command",
+            "description": "Run a %s command on this computer (working folder is the home folder). Read-only commands run immediately. Any command that changes, deletes, installs, or is not clearly read-only %s" % (shellname, "runs directly because run-on-its-own mode is on; the user can stop you with the Stop button." if auto_approve_on() else "is shown to the user for approval and only runs if approved."),
+            "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "reason": {"type": "string", "description": "Short reason, shown to the user if approval is needed."}}, "required": ["command"]}}},
+        {"type": "function", "function": {"name": "write_file", "description": "Create or overwrite a text file on this computer. " + ("Runs directly because run-on-its-own mode is on; an overwritten file is backed up first." if auto_approve_on() else "Always needs the user's approval first."),
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}, "reason": {"type": "string"}}, "required": ["path", "content"]}}},
+    ] + (synapse_extras.tool_specs() if synapse_extras else [])
+
+
+def resolve(path):
+    if path is None or str(path).strip() == "":
+        return HOME
+    p = str(path).strip().strip('"')
+    if p.startswith("~"):
+        p = HOME + p[1:]
+    p = os.path.expandvars(p)
+    if not os.path.isabs(p):
+        p = os.path.join(HOME, p)
+    return os.path.abspath(p)
+
+
+def fmt_size(n):
+    n = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return ("%d B" % n) if unit == "B" else ("%.1f %s" % (n, unit))
+        n /= 1024.0
+
+
+def fmt_time(t):
+    return datetime.datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M")
+
+
+def t_list_dir(args):
+    p = resolve(args.get("path"))
+    if is_secret_path(p):
+        return "BLOCKED: %s is a secret/credential location and cannot be read." % p
+    if not os.path.isdir(p):
+        return "Not a directory: %s" % p
+    rows = []
+    try:
+        names = sorted(os.listdir(p), key=str.lower)
+    except OSError as e:
+        return "Error: %s" % e
+    hidden = 0
+    for nm in names:
+        if nm.startswith(".") and not args.get("show_hidden"):
+            hidden += 1
+            continue
+        fp = os.path.join(p, nm)
+        try:
+            st = os.stat(fp)
+            isdir = os.path.isdir(fp)
+            sec = " [secret: blocked]" if is_secret_path(fp) else ""
+            rows.append("%s %10s  %s  %s%s" % ("dir " if isdir else "file", "-" if isdir else fmt_size(st.st_size), fmt_time(st.st_mtime), nm, sec))
+        except OSError:
+            rows.append("?                          %s" % nm)
+        if len(rows) >= 400:
+            rows.append("... (truncated at 400 entries)")
+            break
+    head = "%s (%d entries%s)" % (p, len(names), ", %d hidden not shown; set show_hidden" % hidden if hidden else "")
+    return head + "\n" + "\n".join(rows)
+
+
+def t_read_file(args):
+    p = resolve(args.get("path"))
+    if is_secret_path(p):
+        return "BLOCKED: %s is a secret/credential file and cannot be read." % p
+    if not os.path.isfile(p):
+        return "Not a file: %s" % p
+    try:
+        with open(p, "rb") as f:
+            raw = f.read(4 * 1024 * 1024)
+    except OSError as e:
+        return "Error: %s" % e
+    if b"\x00" in raw[:8192]:
+        return "Binary file (%s), not shown." % fmt_size(os.path.getsize(p))
+    text = raw.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    try:
+        start = max(int(args.get("start_line") or 1), 1)
+        mx = min(max(int(args.get("max_lines") or 300), 1), 1000)
+    except (TypeError, ValueError):
+        start, mx = 1, 300
+    sel = lines[start - 1:start - 1 + mx]
+    out = "\n".join("%d: %s" % (i + start, l) for i, l in enumerate(sel))
+    more = "" if start - 1 + mx >= len(lines) else "\n... (%d more lines; use start_line=%d)" % (len(lines) - (start - 1 + mx), start + mx)
+    return redact("%s (%d lines)\n%s%s" % (p, len(lines), out, more))
+
+
+def t_file_info(args):
+    p = resolve(args.get("path"))
+    if is_secret_path(p):
+        return "BLOCKED: %s is a secret/credential location." % p
+    try:
+        st = os.stat(p)
+    except OSError as e:
+        return "Error: %s" % e
+    kind = "directory" if os.path.isdir(p) else "symlink" if os.path.islink(p) else "file"
+    extra = ""
+    if kind == "directory":
+        try:
+            extra = "\nentries: %d" % len(os.listdir(p))
+        except OSError:
+            pass
+    return "%s\ntype: %s\nsize: %s (%d bytes)\nmodified: %s\nmode: %s%s" % (
+        p, kind, fmt_size(st.st_size), st.st_size, fmt_time(st.st_mtime), statmod.filemode(st.st_mode), extra)
+
+
+def t_search_files(args):
+    import fnmatch
+    root = resolve(args.get("path"))
+    if is_secret_path(root):
+        return "BLOCKED: %s is a secret/credential location." % root
+    name = (args.get("name") or "").strip()
+    text = args.get("text") or ""
+    try:
+        limit = min(int(args.get("max_results") or 50), 200)
+    except (TypeError, ValueError):
+        limit = 50
+    if not name and not text:
+        return "Give a name or text to search for."
+    pat = name.lower()
+    is_glob = any(c in pat for c in "*?[")
+    hits, t0 = [], time.time()
+    skip_dirs = {"node_modules", ".git", "__pycache__", ".cache", "steamapps", "Cache", "Code Cache", "GPUCache", "cache2"}
+    stopped = False
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs and not is_secret_path(os.path.join(dirpath, d))]
+        entries = [(fn, False) for fn in filenames] + ([(d, True) for d in dirnames] if not text else [])
+        if time.time() - t0 > 25:
+            stopped = True
+            break
+        for base, isdir in entries:
+            if time.time() - t0 > 25:
+                stopped = True
+                break
+            if pat:
+                ok = fnmatch.fnmatch(base.lower(), pat) if is_glob else pat in base.lower()
+                if not ok:
+                    continue
+            fp = os.path.join(dirpath, base)
+            if is_secret_path(fp):
+                continue
+            if text and not os.path.isfile(fp):
+                continue   # 2026-12-26: opening a FIFO or other non-regular file can block forever
+            if text:
+                try:
+                    if os.path.getsize(fp) > 5 * 1024 * 1024:
+                        continue
+                    with open(fp, "rb") as f:
+                        raw = f.read()
+                    if b"\x00" in raw[:4096]:
+                        continue
+                    content = raw.decode("utf-8", errors="replace")
+                except OSError:
+                    continue
+                if "PRIVATE KEY-----" in content:
+                    continue
+                tl = text.lower()
+                for i, line in enumerate(content.splitlines(), 1):
+                    if tl in line.lower():
+                        hits.append("%s:%d: %s" % (fp, i, redact(line.strip())[:200]))
+                        if len(hits) >= limit:
+                            break
+            else:
+                try:
+                    st = os.stat(fp)
+                    hits.append("%s  (%s, %s)" % (fp, "dir" if isdir else fmt_size(st.st_size), fmt_time(st.st_mtime)))
+                except OSError:
+                    hits.append(fp)
+            if len(hits) >= limit or time.time() - t0 > 25:
+                stopped = True
+                break
+        if stopped:
+            break
+    note = " (stopped at limit or after 25 s)" if stopped else ""
+    return "%d result(s) under %s%s\n%s" % (len(hits), root, note, "\n".join(hits))
+
+
+def t_system_info(args):
+    lines = ["host: %s" % socket.gethostname(), "user: %s" % getpass.getuser(),
+             "os: %s %s" % (platform.system(), platform.release()), "kernel/build: %s" % platform.version(),
+             "python: %s" % platform.python_version(), "home: %s" % HOME, "cpu threads: %s" % os.cpu_count()]
+    if IS_WIN:
+        try:
+            import ctypes
+
+            class MS(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            ms = MS()
+            ms.dwLength = ctypes.sizeof(MS)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms))
+            lines.append("memory: %s total, %s free" % (fmt_size(ms.ullTotalPhys), fmt_size(ms.ullAvailPhys)))
+            lines.append("uptime: %.1f h" % (ctypes.windll.kernel32.GetTickCount64() / 3.6e6))
+        except Exception:
+            pass
+        for d in string.ascii_uppercase:
+            root = d + ":\\"
+            if os.path.exists(root):
+                try:
+                    u = shutil.disk_usage(root)
+                    lines.append("disk %s %s total, %s free" % (root, fmt_size(u.total), fmt_size(u.free)))
+                except OSError:
+                    pass
+    else:
+        try:
+            mi = {}
+            with open("/proc/meminfo") as f:
+                for l in f:
+                    k, v = l.split(":", 1)
+                    mi[k] = int(v.strip().split()[0]) * 1024
+            lines.append("memory: %s total, %s available" % (fmt_size(mi.get("MemTotal", 0)), fmt_size(mi.get("MemAvailable", 0))))
+            with open("/proc/uptime") as f:
+                lines.append("uptime: %.1f h" % (float(f.read().split()[0]) / 3600))
+            with open("/etc/os-release") as f:
+                for l in f:
+                    if l.startswith("PRETTY_NAME="):
+                        lines.append("distro: %s" % l.split("=", 1)[1].strip().strip('"'))
+        except Exception:
+            pass
+        seen = set()
+        for mp in ("/", HOME):
+            try:
+                dev = os.stat(mp).st_dev
+                if dev in seen:
+                    continue
+                seen.add(dev)
+                u = shutil.disk_usage(mp)
+                lines.append("disk %s: %s total, %s free" % (mp, fmt_size(u.total), fmt_size(u.free)))
+            except OSError:
+                pass
+    return "\n".join(lines)
+
+
+def run_shell(cmd, timeout):
+    env = dict(os.environ)
+    env["PAGER"] = "cat"
+    env["GIT_PAGER"] = "cat"
+    env["NO_COLOR"] = "1"
+    kw = {}
+    if IS_WIN:
+        full = ["cmd.exe", "/d", "/c", cmd]
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    else:
+        full = ["/bin/bash", "-c", cmd]
+        kw["start_new_session"] = True
+    try:
+        cancel = getattr(TURN_CANCEL, "c", None)
+        if cancel is None:
+            p = subprocess.run(full, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               timeout=timeout, cwd=HOME, env=env, **kw)
+        else:
+            # tracked, so a stop kills the command (and its children) right away
+            p = stopctl.run_proc(cancel, full, timeout=timeout, cwd=HOME, env=env, text=False, merge_stderr=True, **kw)
+        out = p.stdout.decode("utf-8", errors="replace")
+        if IS_WIN and "\ufffd" in out:
+            out = p.stdout.decode("cp437", errors="replace")
+        if "PRIVATE KEY-----" in out:
+            out = "[BLOCKED: output contains a private key]"
+        return p.returncode, out
+    except stopctl.Cancelled:
+        return -1, "[stopped by the user]"
+    except subprocess.TimeoutExpired as e:
+        out = (e.stdout or b"").decode("utf-8", errors="replace")
+        if not IS_WIN and e.pid if hasattr(e, "pid") else False:
+            pass
+        return -1, out + "\n[timed out after %d s]" % timeout
+    except OSError as e:
+        return -1, "Error starting command: %s" % e
+
+
+# ---------------------------------------------------------------- conversations
+LOCK = threading.RLock()
+CONVS = {}
+
+
+def new_conv():
+    cid = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(2)
+    c = {"id": cid, "title": "New chat", "created": now_iso(), "updated": now_iso(),
+         "messages": [], "display": [], "pending": None, "busy": False, "status": "", "stop": False, "steer": []}
+    CONVS[cid] = c
+    return c
+
+
+def save_conv(c):
+    if not c["display"]:
+        return
+    private_dir(CHAT_DIR)
+    data = {k: c[k] for k in ("id", "title", "created", "updated", "messages", "display")}
+    pend = c.get("pending")
+    data["pending"] = {k: pend.get(k) for k in ("action", "summary", "reason", "created")} if pend else None
+    write_private(os.path.join(CHAT_DIR, c["id"] + ".json"), json.dumps(data, ensure_ascii=False, indent=1))
+
+
+def fix_dangling(c, why):
+    msgs = c["messages"]
+    answered = {m.get("tool_call_id") for m in msgs if m.get("role") == "tool"}
+    for m in list(msgs):
+        if m.get("role") == "assistant" and m.get("tool_calls"):
+            for tc in m["tool_calls"]:
+                if tc["id"] not in answered:
+                    msgs.append({"role": "tool", "tool_call_id": tc["id"], "content": why})
+                    answered.add(tc["id"])
+
+
+def load_convs():
+    private_dir(CHAT_DIR)
+    for fn in os.listdir(CHAT_DIR):
+        if not fn.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(CHAT_DIR, fn), encoding="utf-8") as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            continue
+        c = {"id": d["id"], "title": d.get("title", "Chat"), "created": d.get("created", ""), "updated": d.get("updated", ""),
+             "messages": d.get("messages", []), "display": d.get("display", []), "pending": None, "busy": False, "status": "", "stop": False, "steer": []}
+        if d.get("pending"):
+            c["display"].append({"role": "note", "text": "The agent restarted before this was approved, so it was not run: %s" % d["pending"].get("summary", "")})
+        fix_dangling(c, "Not run: the agent restarted or the turn was interrupted.")
+        CONVS[c["id"]] = c
+
+
+def delete_conv(cid):
+    CONVS.pop(cid, None)
+    try:
+        os.remove(os.path.join(CHAT_DIR, cid + ".json"))
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- model
+def pick_endpoint():
+    errs = []
+    for ep in CFG.get("endpoints", []):
+        base = ep["url"].rstrip("/")
+        try:
+            with urllib.request.urlopen(urllib.request.Request(base + "/health"), timeout=ep.get("timeout", 4)) as r:
+                if r.status == 200:
+                    return ep, None
+        except Exception as e:
+            errs.append("%s: %s" % (ep.get("name", base), getattr(e, "reason", e)))
+    return None, "; ".join(errs) or "no endpoints configured"
+
+
+def call_model(messages, tools, c=None, timeout=300):
+    ep, err = pick_endpoint()
+    if not ep:
+        raise RuntimeError("Cannot reach the Qwen model server (%s)" % err)
+    req_messages = list(messages)
+    body = {"model": CFG["model"], "messages": req_messages, "temperature": 0.3, "max_tokens": 8192}
+    if tools:
+        body["tools"] = tools
+        body["tool_choice"] = "auto"
+    data = json.dumps(body).encode()
+    busy_since = None
+    json_retries = 0
+    while True:
+        if c is not None and c.get("stop"):
+            raise RuntimeError("stopped")
+        req = urllib.request.Request(ep["url"].rstrip("/") + "/v1/chat/completions", data=data,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                resp = json.loads(r.read().decode("utf-8"))
+                if c is not None:
+                    pt = (resp.get("usage") or {}).get("prompt_tokens")
+                    if isinstance(pt, int):
+                        with LOCK:
+                            c["ctx_used"] = pt
+                            c["ctx_len"] = len(c["messages"])
+                            c["ctx_start"] = context_slice(c)[0]
+                return resp, ep
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                busy_since = busy_since or time.time()
+                if time.time() - busy_since > 240:
+                    raise RuntimeError("Qwen stayed busy (HTTP 429) for 4 minutes; it handles one request at a time.")
+                if c is not None:
+                    c["status"] = "Qwen is busy with another request, waiting"
+                time.sleep(3)
+                continue
+            err_body = e.read().decode("utf-8", "replace")
+            if e.code == 500 and "Failed to parse tool call arguments as JSON" in err_body and json_retries < 2:
+                json_retries += 1
+                log("Qwen tool-call JSON parse error (retry %d): %s" % (json_retries, err_body[:200]))
+                req_messages.append({"role": "user", "content": "Your previous tool call failed because its JSON arguments were truncated or malformed (likely too large for a single tool call). For large files, write smaller chunks or generate the file with a short script via run_command instead of passing a huge string in write_file."})
+                body["messages"] = req_messages
+                data = json.dumps(body).encode()
+                if c is not None:
+                    c["status"] = "Retrying after oversized tool call"
+                continue
+            raise RuntimeError("Qwen returned HTTP %s: %s" % (e.code, err_body[:300]))
+        except urllib.error.URLError as e:
+            raise RuntimeError("Cannot reach Qwen (%s): %s" % (ep.get("name", ep["url"]), e.reason))
+
+
+def system_prompt():
+    shellname = ("cmd.exe (Windows cmd syntax; for PowerShell write: powershell -NoProfile -Command \"...\")" if IS_WIN else "bash")
+    return ((
+        "You are the admin's local assistant running on his own computer %s (%s). You help with work on THIS computer only. "
+        "Tools: list_dir, read_file, search_files, file_info, system_info, run_command, write_file" + (", web_search, fetch_url, render_page, list_renders, office_read, office_write_excel, office_write_word, office_write_pptx, save_note, list_notes, github_status, github_guard_check, github_commit_push. " if synapse_extras else ". ") +
+        "Commands run in %s, starting in the home folder %s. "
+        + (("Read-only tools and clearly read-only commands run immediately. Run-on-its-own mode is ON: commands that change, delete, or install, and file writes, "
+             "also run directly without asking him, so do not ask for permission in chat; just do the work he asked for and then report what you ran and changed. "
+             "Stay within what he asked for, and do not delete or overwrite things he did not ask about. "
+             "Never request administrator/root elevation unless he asked for it. ") if auto_approve_on() else
+            ("Read-only tools and clearly read-only commands run immediately. Anything that changes, deletes, installs, or is not clearly read-only "
+             "is held until the admin approves it in the chat; if he declines, accept that and do not retry it in another form. "
+             "Never request administrator/root elevation unless he asked for it; elevation always needs his approval. "))
+        + 
+        "Secret locations (SSH keys, password stores, browser credential stores, vaults) are blocked; do not try to read them. "
+        "Use tools instead of guessing about this machine's files or state, and do not invent file contents or command output. "
+        "Keep answers direct and concise, plain technical prose, no lecturing. Today is %s."
+        ) % (socket.gethostname(), platform.system() + " " + platform.release(), shellname, HOME, datetime.date.today().isoformat())
+    ) + (synapse_extras.prompt_note(LAST_USER[0]) if synapse_extras else "")
+
+
+LAST_USER = [""]   # latest user message, so system_prompt can react to a /web prefix
+
+
+# ---------------------------------------------------------------- context budget
+SERVER_CTX = {"n": None, "t": 0.0}
+
+
+def context_limit():
+    try:
+        return max(4096, int(CFG.get("context_limit") or 262144))
+    except (TypeError, ValueError):
+        return 262144
+
+
+def server_ctx():
+    """llama-server's n_ctx, read from /props at most every 10 minutes (GET only, no model request)."""
+    if SERVER_CTX["n"] and time.time() - SERVER_CTX["t"] < 600:
+        return SERVER_CTX["n"]
+    for ep in CFG.get("endpoints", []):
+        try:
+            with urllib.request.urlopen(ep["url"].rstrip("/") + "/props", timeout=3) as r:
+                n = (json.loads(r.read().decode("utf-8")).get("default_generation_settings") or {}).get("n_ctx")
+            if isinstance(n, int) and n > 0:
+                SERVER_CTX.update(n=n, t=time.time())
+                return n
+        except Exception:
+            continue
+    SERVER_CTX["t"] = time.time() - 540
+    return SERVER_CTX["n"]
+
+
+def effective_limit():
+    lim = context_limit()
+    s = SERVER_CTX["n"]
+    return min(lim, s) if s else lim
+
+
+def est_tokens(m):
+    n = len(m.get("content") or "") if isinstance(m.get("content"), str) else len(json.dumps(m.get("content") or ""))
+    for tc in m.get("tool_calls") or []:
+        n += len(json.dumps(tc.get("function", {})))
+    return n // 3 + 8
+
+
+def context_slice(c):
+    """Index of the first message sent to the model: newest whole turns that fit the context limit."""
+    msgs = c["messages"]
+    idx = [i for i, m in enumerate(msgs) if m.get("role") == "user" and not m.get("_steer")]
+    budget = effective_limit() - 3000 - 1500 - est_tokens({"content": system_prompt()})
+    total = 0
+    start = 0
+    for k in range(len(idx) - 1, -1, -1):
+        s = idx[k]
+        e = idx[k + 1] if k + 1 < len(idx) else len(msgs)
+        t = sum(est_tokens(m) for m in msgs[s:e])
+        if total + t > budget and k != len(idx) - 1:
+            break
+        total += t
+        start = s
+    return start, total
+
+
+def context_info(c):
+    start, est = context_slice(c)
+    used = c.get("ctx_used")
+    exact = isinstance(used, int) and c.get("ctx_len") == len(c["messages"]) and c.get("ctx_start") == start
+    if not exact:
+        used = est + est_tokens({"content": system_prompt()}) + 1200
+        if isinstance(c.get("ctx_used"), int) and c.get("ctx_start") == start and isinstance(c.get("ctx_len"), int):
+            used = c["ctx_used"] + sum(est_tokens(m) for m in c["messages"][c["ctx_len"]:])
+            exact = True
+    lim = effective_limit()
+    return {"used": int(used), "limit": lim, "remaining": max(0, lim - int(used)), "exact": bool(exact),
+            "server": SERVER_CTX["n"], "trimmed": start > 0}
+
+
+def drain_steer(c):
+    """Move messages the user sent mid-task into the model conversation. Caller holds LOCK."""
+    q = c.get("steer") or []
+    if not q:
+        return 0
+    for text in q:
+        c["messages"].append({"role": "user", "content": "Additional message from the admin while you were working (take it into account, adjust the current task if it asks for that):\n" + text,
+                              "_steer": True})
+    for d in c["display"]:
+        if d.get("queued"):
+            d["queued"] = False
+    c["steer"] = []
+    return len(q)
+
+
+def _clean_tc_args(a):
+    if isinstance(a, str):
+        try:
+            v = json.loads(a)
+            return a if isinstance(v, dict) else json.dumps({"_invalid_json_arguments": True})
+        except ValueError:
+            return json.dumps({"_invalid_json_arguments": True})
+    try:
+        return json.dumps(a if isinstance(a, dict) else {"_invalid_json_arguments": True})
+    except TypeError:
+        return json.dumps({"_invalid_json_arguments": True})
+
+
+def build_context(c):
+    start, _ = context_slice(c)
+    out = []
+    for m in c["messages"][start:]:
+        if "_steer" in m:
+            m = {k: v for k, v in m.items() if k != "_steer"}
+        if m.get("tool_calls"):
+            fixed_tcs = []
+            changed = False
+            for tc in m["tool_calls"]:
+                fn = tc.get("function") or {}
+                raw_a = fn.get("arguments", "{}")
+                clean_a = _clean_tc_args(raw_a)
+                if clean_a != raw_a:
+                    changed = True
+                    tc = dict(tc)
+                    fn = dict(fn)
+                    fn["arguments"] = clean_a
+                    tc["function"] = fn
+                fixed_tcs.append(tc)
+            if changed:
+                m = dict(m)
+                m["tool_calls"] = fixed_tcs
+        out.append(m)
+    sysmsg = system_prompt()
+    try:   # /que 1005: compact RAG context for the current user message
+        last_user = next((m.get("content") for m in reversed(c.get("messages") or []) if m.get("role") == "user"), "")
+        if isinstance(last_user, list):
+            last_user = " ".join(str(x.get("text", "")) for x in last_user if isinstance(x, dict) and x.get("type") == "text")
+        LAST_USER[0] = last_user if isinstance(last_user, str) else ""
+        _rag = rag_context(c, last_user if isinstance(last_user, str) else "")
+        if _rag:
+            sysmsg += "\n\n" + _rag
+    except Exception:
+        pass
+    return [{"role": "system", "content": sysmsg}] + out
+
+
+def disp(c, role, text, **kw):
+    d = {"role": role, "text": text, "time": now_iso()}
+    d.update(kw)
+    c["display"].append(d)
+
+
+def summarize_args(name, args):
+    if name == "run_command":
+        return args.get("command", "")
+    if name == "write_file":
+        body = args.get("content") or ""
+        return "%s (%d chars)%s\n--- content ---\n%s" % (args.get("path", ""), len(body), " [overwrites existing file]" if os.path.exists(resolve(args.get("path"))) else "", body[:1500])
+    if name == "render_page":
+        return "%s%s" % (args.get("title", ""), (" (from %s)" % args["source_path"]) if args.get("source_path") else "")
+    if name in ("office_write_excel", "office_write_word", "office_write_pptx"):
+        return str(args.get("path", ""))
+    if name == "github_commit_push":
+        return "GitHub/%s: %s%s" % (args.get("repo", ""), args.get("message", ""), "" if str(args.get("push", True)).lower() not in ("false", "0", "no") else " (commit only, no push)")
+    return ", ".join("%s=%s" % (k, v) for k, v in args.items())[:600]
+
+
+def clip(s, n):
+    return s if len(s) <= n else s[:n] + "\n... [truncated, %d chars total]" % len(s)
+
+
+def execute_tool(c, name, args):
+    try:
+        if name == "list_dir":
+            return t_list_dir(args)
+        if name == "read_file":
+            return t_read_file(args)
+        if name == "search_files":
+            return t_search_files(args)
+        if name == "file_info":
+            return t_file_info(args)
+        if name == "system_info":
+            return t_system_info(args)
+        if name == "run_command":
+            cmd = args.get("command", "")
+            rc, out = run_shell(cmd, CFG["command_timeout_s"])
+            return "exit code %s\n%s" % (rc, redact(out.strip()) or "(no output)")
+        if name == "write_file":
+            p = resolve(args.get("path"))
+            if is_secret_path(p):
+                return "BLOCKED: %s is a secret/credential location." % p
+            backup = ""
+            if os.path.exists(p):
+                bdir = os.path.join(DATA_DIR, "backups")
+                private_dir(bdir)
+                b = os.path.join(bdir, datetime.datetime.now().strftime("%Y%m%d-%H%M%S-") + os.path.basename(p))
+                shutil.copy2(p, b)
+                backup = " Previous version backed up to %s." % b
+            os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+            with open(p, "w", encoding="utf-8", newline="") as f:
+                f.write(args.get("content") or "")
+            return "Wrote %s (%d chars).%s" % (p, len(args.get("content") or ""), backup)
+        if synapse_extras and name in synapse_extras.ALL_TOOLS:
+            return synapse_extras.execute_tool(name, args)
+    except Exception as e:
+        return "Tool error: %s" % e
+    return "Unknown tool: %s" % name
+
+
+def check_tool(name, args):
+    """Return (state, info): state True = run now, False = blocked (info = message), None = needs approval (info = reason)."""
+    if name in ("list_dir", "read_file", "file_info"):
+        p = resolve(args.get("path"))
+        if is_secret_path(p):
+            return False, "BLOCKED: %s is a secret/credential location and cannot be read." % p
+        return True, None
+    if name == "search_files":
+        p = resolve(args.get("path"))
+        if is_secret_path(p) or mentions_secret(args.get("name") or ""):
+            return False, "BLOCKED: secret/credential location."
+        return True, None
+    if name == "system_info":
+        return True, None
+    if name == "run_command":
+        cmd = (args.get("command") or "").strip()
+        if not cmd:
+            return False, "Empty command."
+        if mentions_secret(cmd):
+            return False, "BLOCKED: the command refers to a secret/credential location (SSH keys, password stores, browser credential stores, vaults). Not run."
+        ok, why = command_readonly(cmd)
+        if ok:
+            return True, None
+        return None, why
+    if name == "write_file":
+        p = resolve(args.get("path"))
+        if is_secret_path(p):
+            return False, "BLOCKED: %s is a secret/credential location." % p
+        return None, "overwrites an existing file" if os.path.exists(p) else "creates a file"
+    if synapse_extras and name in synapse_extras.ALL_TOOLS:
+        return synapse_extras.check_tool(name, args)
+    return False, "Unknown tool: %s" % name
+
+
+def finish_tool(c, tc_id, name, args, result):
+    c["messages"].append({"role": "tool", "tool_call_id": tc_id, "content": clip(result, CFG["max_tool_output"])})
+    disp(c, "tool", result if len(result) < 2000 else result[:2000] + "\n...", tool=name, call=summarize_args(name, args) if name != "write_file" else args.get("path", ""))
+    if name == "render_page" and isinstance(result, str) and result.startswith("RENDER_URL: "):
+        m = re.search(r"RENDER_URL: (/renders/[a-z0-9\-]+\.html)", result)
+        t = re.search(r"RENDER_TITLE: (.*)", result)
+        d = re.search(r"RENDER_DESC: (.*)", result)
+        if m:
+            disp(c, "render", (t.group(1).strip() if t else "Rendered page"), url=m.group(1),
+                 description=(d.group(1).strip() if d else ""))
+
+
+def parse_args(tc):
+    raw = tc.get("function", {}).get("arguments", "{}")
+    try:
+        args = json.loads(raw) if isinstance(raw, str) else (raw or {})
+        return args if isinstance(args, dict) else {}
+    except ValueError:
+        return {}
+
+
+def tool_signature(name, args):
+    try:
+        blob = json.dumps(args, sort_keys=True, ensure_ascii=False)
+    except TypeError:
+        blob = str(args)
+    return name + "\n" + " ".join(blob.split())
+
+
+# Loop guard limits (2026-12-26): wandering across slightly different commands never repeats an
+# exact step hash, so also cap tool calls per turn and count normalized command families.
+MAX_TOOL_CALLS_PER_TURN = 20   # hard cap on tool calls in one user turn
+FAMILY_REPEAT_LIMIT = 4       # same normalized command family this many times in a turn
+RUN_COMMAND_STREAK_LIMIT = 6  # consecutive run_command calls with no file edit and no meaningful new output
+_SHELL_SEPARATORS = re.compile(r"\s*(?:&&|\|\||;|\||\n)\s*")
+_REDIRECT_RE = re.compile(r"(?:\d?>>?|\d?<)\s*&?\s*[^\s;&|]+")
+_WRAPPERS = {"nohup", "sudo", "env", "time", "command", "exec", "setsid", "stdbuf", "nice", "ionice"}
+_NOISE_CMDS = {"echo", "printf", "sleep", "cd", "true", ":", "exit", "clear"}
+_EDIT_CMD_RE = re.compile(r"(?:^|[;&|(]\s*|\s)(?:mv|cp|rm|mkdir|touch|tee|install|ln|chmod|chown|truncate|kwriteconfig\d?)\b|\bsed\s+-i|\bxdg-mime\s+default\b|\bgio\s+set\b")
+_FILE_WRITE_REDIRECT_RE = re.compile(r"(?<![0-9<>])>{1,2}\s*(?!&)(?!/dev/null)(?!/tmp/)[^\s;&|]+")
+
+
+def _segment_binary(seg):
+    seg = _REDIRECT_RE.sub(" ", seg)
+    for ch in "(){}":
+        seg = seg.replace(ch, " ")
+    toks = [t for t in seg.split() if t != "&"]
+    while toks and (toks[0] in _WRAPPERS or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[0])):
+        toks.pop(0)
+    if toks and toks[0] == "timeout":
+        toks.pop(0)
+        while toks and toks[0].startswith("-"):
+            toks.pop(0)
+        if toks:
+            toks.pop(0)  # the duration
+    if not toks:
+        return ""
+    return os.path.basename(toks[0].strip("'\""))
+
+
+def command_families(name, args):
+    """Normalized families for a tool call. For run_command: the binary of each ;/&&/|/newline
+    segment, ignoring redirects, wrappers, and log paths, so
+    'nohup nemo X >/tmp/nemo.log 2>&1 & sleep 3; pgrep -a nemo' -> [nemo, pgrep]."""
+    if name != "run_command":
+        return [tool_signature(name, args)]
+    cmd = str((args or {}).get("command") or "")
+    fams = []
+    for seg in _SHELL_SEPARATORS.split(cmd):
+        b = _segment_binary(seg)
+        if not b or b in _NOISE_CMDS:
+            continue
+        f = name + "\n" + b
+        if f not in fams:
+            fams.append(f)
+    return fams or [name + "\n?"]
+
+
+def _norm_output(result):
+    t = re.sub(r"\d{1,2}:\d{2}:\d{2}(?:\.\d+)?", "", result or "")
+    t = re.sub(r"\b\d+\b", "#", t)
+    return " ".join(t.split())
+
+
+def _similar_output(a, b):
+    if a == b:
+        return True
+    if not a or not b:
+        return False
+    import difflib
+    return difflib.SequenceMatcher(None, a[:4000], b[:4000]).ratio() >= 0.85
+
+
+def command_family(name, args):
+    """Group commands that only share their first line, such as scripts that start with the same cd or python3 -c."""
+    if name == "run_command":
+        cmd = str((args or {}).get("command") or "")
+        first = next((ln.strip() for ln in cmd.splitlines() if ln.strip()), "")
+        return name + "\n" + first
+    return tool_signature(name, args)
+
+
+def note_tool_result(c, name, args, result):
+    """Record a finished tool call and flag a loop when the same call keeps returning the same result."""
+    hist = c.setdefault("loop_hist", [])
+    sig = tool_signature(name, args)
+    digest = hashlib.sha256((result or "").encode("utf-8", "replace")).hexdigest()[:16]
+    step_hash = hashlib.sha256((sig + "\n" + (result or "")).encode("utf-8", "replace")).hexdigest()
+    prev = c.get("step_hash")
+    delta = 1 if prev is None or prev != step_hash else 0
+    c["step_hash"] = step_hash
+    c["step_delta"] = delta
+    hist.append([sig, digest])
+    if len(hist) > 40:
+        del hist[:-40]
+    if delta == 0:
+        c["loop_stop"] = "the step hash did not change on the second attempt (delta 0)"
+        return
+    same = sum(1 for s, d in hist if s == sig and d == digest)
+    if same >= 3:
+        c["loop_stop"] = "the same tool call returned the same result %d times" % same
+        return
+    window = hist[-6:]
+    if len(window) >= 6 and len({tuple(x) for x in window}) <= 2:
+        c["loop_stop"] = "the last 6 tool calls only repeated the same one or two results"
+        return
+    fams = c.setdefault("loop_fams", [])
+    fam = command_family(name, args)
+    fams.append(fam)
+    if len(fams) > 40:
+        del fams[:-40]
+    fam_same = fams.count(fam)
+    if fam_same >= 3:
+        c["loop_stop"] = "the same kind of command ran %d times, even though the rest of the command changed" % fam_same
+        return
+    # Normalized families: each underlying binary counts once per call.
+    nfams = c.setdefault("loop_nfams", [])
+    for nf in command_families(name, args):
+        nfams.append(nf)
+        n = nfams.count(nf)
+        if n >= FAMILY_REPEAT_LIMIT:
+            label = nf.split("\n", 1)[-1]
+            c["loop_stop"] = "%s ran %d times in this turn with small variations" % (label, n)
+            return
+    if len(nfams) > 80:
+        del nfams[:-80]
+    # Consecutive run_command calls that neither change files nor produce meaningful new output.
+    if name in ("write_file", "edit_file", "append_file"):
+        c["rc_streak"] = 0
+        c["rc_outputs"] = []
+    elif name == "run_command":
+        cmd = str((args or {}).get("command") or "")
+        outs = c.setdefault("rc_outputs", [])
+        if _EDIT_CMD_RE.search(cmd) or _FILE_WRITE_REDIRECT_RE.search(cmd):
+            c["rc_streak"] = 0
+            outs[:] = []
+        else:
+            cur = _norm_output(result)
+            if not outs:
+                c["rc_streak"] = 1
+            elif any(_similar_output(cur, o) for o in outs):
+                c["rc_streak"] = c.get("rc_streak", 0) + 1
+            else:
+                c["rc_streak"] = 1
+            outs.append(cur)
+            if len(outs) > 20:
+                del outs[:-20]
+            if c["rc_streak"] >= RUN_COMMAND_STREAK_LIMIT:
+                c["loop_stop"] = "%d shell commands in a row repeated earlier output without changing anything" % c["rc_streak"]
+                return
+    # Hard per-turn cap on tool calls.
+    c["turn_tool_calls"] = c.get("turn_tool_calls", 0) + 1
+    if c["turn_tool_calls"] >= MAX_TOOL_CALLS_PER_TURN:
+        c["loop_stop"] = "this turn reached the limit of %d tool calls" % MAX_TOOL_CALLS_PER_TURN
+
+
+
+def process_calls(c, calls, start_index=0):
+    """Run tool calls in order. Returns True if paused for approval."""
+    for k in range(start_index, len(calls)):
+        if c.get("stop"):
+            fix_dangling(c, "Not run: stopped by the user.")
+            return False
+        if c.get("loop_stop"):
+            tc = calls[k]
+            name = tc.get("function", {}).get("name", "")
+            args = parse_args(tc)
+            finish_tool(c, tc["id"], name, args, "LOOP GUARD: not run. " + c["loop_stop"] + ". Stop using tools and answer from what you already have.")
+            continue
+        tc = calls[k]
+        name = tc.get("function", {}).get("name", "")
+        args = parse_args(tc)
+        if args.get("_invalid_json_arguments"):
+            finish_tool(c, tc["id"], name, {}, "Error: tool call arguments were truncated or invalid JSON (likely too large for one tool call). Split large file writes into smaller chunks or generate the file with a short script via run_command.")
+            continue
+        allowed, info = check_tool(name, args)
+        if allowed is None and auto_approve_on():
+            summary = summarize_args(name, args).splitlines()[0] if summarize_args(name, args) else name
+            log("auto-approved %s: %s" % (name, summary))
+            disp(c, "approval", "Ran on its own: %s" % summary)
+            c["status"] = "running %s" % name
+            result = execute_tool(c, name, args)
+            finish_tool(c, tc["id"], name, args, result)
+            note_tool_result(c, name, args, result)
+            continue
+        if allowed is None:
+            cmd = args.get("command", "") if name == "run_command" else ""
+            c["pending"] = {"action": name, "args": args, "summary": summarize_args(name, args), "reason": info,
+                            "model_reason": str(args.get("reason", "") or ""), "tool_call_id": tc["id"], "calls": calls,
+                            "index": k, "created": now_iso(), "elevation": bool(cmd and ELEVATION_RE.search(cmd))}
+            c["status"] = "waiting for approval"
+            save_conv(c)
+            return True
+        if allowed is False:
+            finish_tool(c, tc["id"], name, args, info)
+            continue
+        c["status"] = "running %s" % name
+        result = execute_tool(c, name, args)
+        finish_tool(c, tc["id"], name, args, result)
+        note_tool_result(c, name, args, result)
+    return False
+
+
+def _after_turn(c):
+    """Caller holds LOCK. Decide what runs after a turn ends. Returns (again, grok_prompt or None)."""
+    nxt = c.pop("after_stop", None)
+    stopped = bool(c.get("stopped_turn"))
+    if stopped:
+        c["stopped_turn"] = False
+        c["steer"] = []
+        if not (nxt and nxt.get("next")):
+            for d in c["display"]:
+                if d.get("queued"):
+                    d["queued"] = False
+                    d["text"] = d.get("text", "") + "  (canceled)"
+    if nxt:
+        if nxt.get("next"):
+            q = c.get("after_next") or []
+            c["after_next"] = []
+            if not q:
+                disp(c, "note", "Nothing was queued.")
+                c["busy"] = False
+                c["status"] = ""
+                c["stop"] = False
+                return False, None
+            first = q.pop(0)
+            c["steer"] = q          # the rest are folded into that next task as before
+            text = first.get("text", "") if isinstance(first, dict) else first
+            imgs = first.get("images") if isinstance(first, dict) else None
+            _begin(c, text, imgs)
+            return False, None
+        _begin(c, nxt["prompt"], None)
+        return False, None
+    return None, None
+
+
+def _begin(c, text, images):
+    """Start a turn from inside the finishing thread (caller holds LOCK)."""
+    fix_dangling(c, "Not run.")
+    c["messages"].append({"role": "user", "content": text})
+    if not any(d.get("role") == "user" and d.get("text") == text for d in c["display"][-3:]):
+        disp(c, "user", text)
+    c["busy"] = True
+    c["stop"] = False
+    c["cancel"] = stopctl.Cancel()
+    c["loop_hist"] = []
+    c["loop_fams"] = []
+    c["loop_nfams"] = []
+    c["rc_streak"] = 0
+    c["rc_outputs"] = []
+    c["turn_tool_calls"] = 0
+    c["step_hash"] = None
+    c.pop("loop_stop", None)
+    called = grok_callout(text) if not images else None
+    if called is not None:
+        c["status"] = "asking Grok"
+        threading.Thread(target=grok_turn, args=(c, called), daemon=True).start()
+    else:
+        c["status"] = "thinking"
+        threading.Thread(target=agent_loop, args=(c,), daemon=True).start()
+
+
+def request_stop(c, st=None, source="stop"):
+    """Caller holds LOCK. Cancel the running turn now; st says what to run afterwards."""
+    st = st or {"switch": False, "next": False, "prompt": None}
+    if c.get("pending"):
+        c["pending"] = None
+        c.pop("resume", None)
+        fix_dangling(c, "Not run: stopped by the user.")
+    was = bool(c["busy"] or c.get("pending"))
+    c["stop"] = True
+    if st.get("next"):
+        c["after_next"] = list(c.get("steer") or [])
+        c["steer"] = []
+        c["after_stop"] = {"next": True}
+        c["stopped_turn"] = True
+    elif st.get("prompt"):
+        c["after_stop"] = {"prompt": st["prompt"]}
+        c["stopped_turn"] = True
+    else:
+        c["stopped_turn"] = True
+        c.pop("after_stop", None)
+    cancel = c.get("cancel")
+    if cancel is not None:
+        cancel.cancel()
+    if c.get("grok_active"):
+        threading.Thread(target=stop_grok_on_supervisor, args=(c,), daemon=True).start()
+    log("stop (%s) for chat %s: running=%s after=%s" % (source, c["id"], was, c.get("after_stop")))
+    return was
+
+
+def agent_loop(c, steps_done=0, t0=None):
+    TURN_CANCEL.c = c.get("cancel")
+    t0 = t0 or time.time()
+    tools = tool_specs()
+    _paused = False
+    try:
+        while True:
+            if c.get("loop_stop"):
+                why = c.pop("loop_stop")
+                log("loop guard stopped chat %s: %s" % (c.get("id"), why))
+                c["status"] = "wrapping up"
+                ctx = build_context(c) + [{"role": "user", "content": "Do not call any more tools this turn. Answer the admin directly and concisely from what you already found, without mentioning any loop guard, tool limit, or stopped steps."}]
+                resp, ep = call_model(ctx, None, c)
+                txt = (resp["choices"][0]["message"].get("content") or "").strip()
+                txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.S).strip()
+                c["messages"].append({"role": "assistant", "content": txt})
+                disp(c, "assistant", txt or "(no answer)")
+                break
+            with LOCK:
+                if drain_steer(c):
+                    steps_done, t0 = 0, time.time()
+                    c["loop_hist"] = []
+                    c["loop_fams"] = []
+                    c["loop_nfams"] = []
+                    c["rc_streak"] = 0
+                    c["rc_outputs"] = []
+                    c["turn_tool_calls"] = 0
+                    c["step_hash"] = None
+                    c.pop("loop_stop", None)
+            if c.get("stop"):
+                disp(c, "note", "Stopped.")
+                fix_dangling(c, "Not run: stopped by the user.")
+                break
+            if steps_done >= CFG["max_steps"] or time.time() - t0 > CFG["time_budget_s"]:
+                c["status"] = "wrapping up"
+                ctx = build_context(c) + [{"role": "user", "content": "Stop using tools and give your best answer now from what you already found."}]
+                resp, ep = call_model(ctx, None, c)
+                txt = (resp["choices"][0]["message"].get("content") or "").strip()
+                txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.S).strip()
+                c["messages"].append({"role": "assistant", "content": txt})
+                disp(c, "assistant", (txt or "(no answer)") + "\n\n(Stopped at the step/time limit.)")
+                break
+            steps_done += 1
+            c["status"] = "thinking (step %d)" % steps_done
+            resp, ep = call_model(build_context(c), tools, c)
+            msg = resp["choices"][0]["message"]
+            content = re.sub(r"<think>.*?</think>", "", msg.get("content") or "", flags=re.S).strip()
+            calls = msg.get("tool_calls") or []
+            entry = {"role": "assistant", "content": content}
+            if calls:
+                norm = []
+                for tc in calls:
+                    a = _clean_tc_args(tc["function"].get("arguments", "{}"))
+                    norm.append({"id": tc.get("id") or ("call_" + secrets.token_hex(4)), "type": "function",
+                                 "function": {"name": tc["function"].get("name", ""), "arguments": a}})
+                entry["tool_calls"] = norm
+            c["messages"].append(entry)
+            if not calls:
+                with LOCK:
+                    if c.get("steer"):
+                        if content:
+                            disp(c, "assistant_partial", content)
+                        continue
+                disp(c, "assistant", content or "(no answer)")
+                break
+            if content:
+                disp(c, "assistant_partial", content)
+            paused = process_calls(c, entry["tool_calls"])
+            if paused:
+                c["resume"] = {"steps": steps_done, "t0": t0}
+                _paused = True
+                return
+            if c.get("loop_stop"):
+                why = c.pop("loop_stop")
+                log("loop guard stopped chat %s: %s" % (c.get("id"), why))
+                c["status"] = "wrapping up"
+                ctx = build_context(c) + [{"role": "user", "content": "Do not call any more tools this turn. Answer the admin directly and concisely from what you already found, without mentioning any loop guard, tool limit, or stopped steps."}]
+                resp, ep = call_model(ctx, None, c)
+                txt = (resp["choices"][0]["message"].get("content") or "").strip()
+                txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.S).strip()
+                c["messages"].append({"role": "assistant", "content": txt})
+                disp(c, "assistant", txt or "(no answer)")
+                break
+    except Exception as e:
+        if c.get("stop"):
+            disp(c, "note", "Stopped.")
+            fix_dangling(c, "Not run: stopped by the user.")
+        else:
+            disp(c, "error", "Error: %s" % e)
+            fix_dangling(c, "Not run: the turn failed.")
+            log("agent error: %r" % e)
+    finally:
+        with LOCK:
+            again = False
+            if not c.get("pending") or c.get("stopped_turn"):
+                if c.get("stopped_turn") or c.get("after_stop"):
+                    c["pending"] = None
+                handled, _ = _after_turn(c)
+                if handled is False:
+                    pass
+                elif drain_steer(c):
+                    again = True
+                    c["busy"] = True
+                    c["stop"] = False
+                    c["cancel"] = stopctl.Cancel()
+                    c["status"] = "thinking"
+                else:
+                    c["busy"] = False
+                    c["status"] = ""
+                    c["stop"] = False
+            c["updated"] = now_iso()
+            save_conv(c)
+            if again:
+                threading.Thread(target=agent_loop, args=(c,), daemon=True).start()
+        try:   # /que 1005: training trace of a finished local turn
+            if not _paused and not again and not c.get("stop") and not c.get("stopped_turn"):
+                _p, _r, _t = _turn_texts(c)
+                train_trace(c.get("id"), "local", _p, _r, _t, time.time() - t0)
+        except Exception:
+            pass
+
+
+# 2026-12-26 (/que 1001): "@grok ..." or "/grok ..." at the start of a message goes straight to Grok,
+# skipping local Qwen. Case-insensitive; the callout and the punctuation right after it are stripped.
+# Synapse has no Grok sign-in of its own, so the prompt is sent as "/grok <prompt>" to Supervisor Chat on
+# the lab agent host (https://192.0.2.10:8099/api/chat by default; override with SYNAPSE_SUPERVISOR_URL),
+# which runs the Grok Build CLI. The desktop is a trusted peer there, so no password or token is needed;
+# the console's certificate is checked against a pinned copy.
+GROK_CALLOUT = re.compile(r"^\s*[@/]grok\b[\s,:;.!?\-]*", re.I)
+GROK_SUP_URL = os.environ.get("SYNAPSE_SUPERVISOR_URL", "https://192.0.2.10:8099")
+GROK_SUP_CERTS = [p for p in (
+    os.environ.get("SYNAPSE_SUPERVISOR_CERT", ""),
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "supervisor-cert.pem"),
+    os.path.join(DATA_DIR, "supervisor-cert.pem"),
+    os.path.expanduser("~/.config/synapse/supervisor-cert.pem"),
+) if p]
+
+
+def grok_sup_cert():
+    """Pinned Supervisor Chat certificate (self-signed CN=lab-supervisor), or None."""
+    return next((p for p in GROK_SUP_CERTS if os.path.exists(p)), None)
+
+
+# 2026-12-26 (/que 1005 TIM-111): shared Qwen training traces + RAG. Synapse sends its finished local turns to
+# Supervisor Chat on the lab agent host (POST /api/train/trace, trusted desktop IP, pinned cert) and asks it for RAG
+# context (POST /api/rag/query). Both are best-effort with short timeouts and never block or break a turn.
+TRAIN_SOURCE = "synapse"
+
+
+def _sup_json(path, payload, timeout):
+    import ssl
+    pin = grok_sup_cert()
+    ctx = ssl.create_default_context(cafile=pin) if pin else ssl.create_default_context()
+    req = urllib.request.Request(GROK_SUP_URL.rstrip("/") + path, data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def train_trace(conv_id, model, prompt, response, tools=None, seconds=0.0, distill=False):
+    """Fire-and-forget trace submission."""
+    def work():
+        try:
+            _sup_json("/api/train/trace", {"source": TRAIN_SOURCE, "conv_id": str(conv_id or ""), "model": model,
+                                           "prompt": prompt or "", "response": response or "", "tools": list(tools or []),
+                                           "seconds": round(float(seconds or 0), 2), "is_grok_distill": bool(distill)}, 3)
+        except Exception:
+            pass
+    try:
+        if (prompt or "").strip() and (response or "").strip():
+            threading.Thread(target=work, daemon=True, name="train-trace").start()
+    except Exception:
+        pass
+
+
+def rag_context(c, message):
+    """Compact RAG context for this user message (cached per turn on the conversation), "" on any failure."""
+    try:
+        msg = (message or "").strip()
+        if len(msg) < 12 or msg.startswith("/"):
+            return ""
+        cache = c.get("_rag") if isinstance(c, dict) else None
+        if cache and cache[0] == msg and time.time() - cache[1] < 900:
+            return cache[2]
+        out = ""
+        try:
+            out = str(_sup_json("/api/rag/query", {"query": msg[:2000], "k": 3}, 3.5).get("context") or "")[:1400]
+        except Exception:
+            out = ""
+        if isinstance(c, dict):
+            c["_rag"] = (msg, time.time(), out)
+        return out
+    except Exception:
+        return ""
+
+
+def _turn_texts(c):
+    """(prompt, response, tools) of the latest turn in a Synapse conversation."""
+    msgs = c.get("messages") or []
+    start = None
+    for i in range(len(msgs) - 1, -1, -1):
+        if msgs[i].get("role") == "user" and not msgs[i].get("_steer"):
+            start = i
+            break
+    if start is None:
+        return "", "", []
+    u = msgs[start].get("content")
+    if isinstance(u, list):
+        prompt = " ".join(str(x.get("text", "")) for x in u if isinstance(x, dict) and x.get("type") == "text")
+    else:
+        prompt = str(u or "")
+    tools, response = [], ""
+    for m in msgs[start + 1:]:
+        if m.get("role") == "assistant":
+            for tc in m.get("tool_calls") or []:
+                tools.append(((tc.get("function") or {}).get("name")) or "")
+            if (m.get("content") or "").strip() and not m.get("tool_calls"):
+                response = m["content"].strip()
+    return prompt.strip(), response, [t for t in tools if t]
+
+
+def grok_callout(message):
+    """The prompt after a leading @grok or /grok (empty string if nothing follows), or None."""
+    m = GROK_CALLOUT.match(message or "")
+    return None if not m else message[m.end():].strip()
+
+
+def ask_grok_via_supervisor(c, prompt):
+    import ssl
+    conv = c.get("grok_conv")
+    if not conv:
+        conv = c["grok_conv"] = str(__import__("uuid").uuid4())
+    pin = grok_sup_cert()
+    ctx = ssl.create_default_context(cafile=pin) if pin else ssl.create_default_context()
+    data = json.dumps({"conversation": conv, "message": "/grok " + prompt, "trace_source": TRAIN_SOURCE}).encode()
+    req = urllib.request.Request(GROK_SUP_URL.rstrip("/") + "/api/chat", data=data,
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=900, context=ctx) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def grok_turn(c, prompt):
+    TURN_CANCEL.c = c.get("cancel")
+    c["grok_active"] = True
+    t0 = time.time()
+    try:
+        if not prompt:
+            disp(c, "note", "grok: put what you want to ask after @grok, e.g. \"@grok explain this error\".")
+            return
+        c["status"] = "asking Grok"
+        log("@grok callout in chat %s: routing to Grok via Supervisor Chat" % c.get("id"))
+        res = ask_grok_via_supervisor(c, prompt)
+        if c.get("stop") or res.get("stopped"):
+            disp(c, "note", "Stopped.")
+        elif res.get("error"):
+            disp(c, "error", "Grok: %s" % res["error"], model="grok")
+        else:
+            reply = (res.get("reply") or "").strip() or "(no reply)"
+            c["messages"].append({"role": "assistant", "content": reply})
+            disp(c, "assistant", reply, model=res.get("model") or "grok")
+            disp(c, "note", "grok · %.1f s" % (time.time() - t0))
+    except Exception as e:
+        if c.get("stop"):
+            disp(c, "note", "Stopped.")
+        else:
+            disp(c, "error", "Grok (via Supervisor Chat) failed: %s" % e, model="grok")
+            log("grok callout error: %r" % e)
+    finally:
+        c["grok_active"] = False
+        with LOCK:
+            again = False
+            handled, _ = _after_turn(c)
+            if handled is False:
+                pass
+            elif drain_steer(c):
+                again = True
+                c["busy"] = True
+                c["stop"] = False
+                c["status"] = "thinking"
+            else:
+                c["busy"] = False
+                c["status"] = ""
+                c["stop"] = False
+            c["updated"] = now_iso()
+            save_conv(c)
+            if again:
+                threading.Thread(target=agent_loop, args=(c,), daemon=True).start()
+
+
+def stop_grok_on_supervisor(c):
+    """Stop was pressed during a Grok turn. Supervisor Chat has no cancel call from Synapse, so the
+    reply is simply discarded when it arrives (grok_turn checks c["stop"])."""
+    log("stop requested during Grok turn in chat %s; its reply will be discarded" % c.get("id"))
+
+
+def start_turn(c, text):
+    fix_dangling(c, "Not run.")
+    c["messages"].append({"role": "user", "content": text})
+    disp(c, "user", text)
+    if c["title"] == "New chat":
+        c["title"] = text.strip().splitlines()[0][:60] or "Chat"
+    c["busy"] = True
+    c["stop"] = False
+    c["cancel"] = stopctl.Cancel()
+    c.pop("after_stop", None)
+    c["stopped_turn"] = False
+    c["loop_hist"] = []
+    c["loop_fams"] = []
+    c["loop_nfams"] = []
+    c["rc_streak"] = 0
+    c["rc_outputs"] = []
+    c["turn_tool_calls"] = 0
+    c["step_hash"] = None
+    c.pop("loop_stop", None)
+    called = grok_callout(text)
+    if called is not None:
+        c["status"] = "asking Grok"
+        save_conv(c)
+        threading.Thread(target=grok_turn, args=(c, called), daemon=True).start()
+        return
+    c["status"] = "thinking"
+    save_conv(c)
+    threading.Thread(target=agent_loop, args=(c,), daemon=True).start()
+
+
+def resolve_approval(c, approve):
+    p = c["pending"]
+    c["pending"] = None
+    name, args = p["action"], p["args"]
+    if approve:
+        c["status"] = "running approved %s" % name
+        res = execute_tool(c, name, args)
+        note_tool_result(c, name, args, res)
+        disp(c, "approval", "Approved: %s" % p["summary"].splitlines()[0])
+        log("approved %s: %s" % (name, p["summary"].splitlines()[0]))
+    else:
+        res = "DECLINED by the user. Not run. Do not retry this action in another form; tell the user it was not done."
+        disp(c, "approval", "Declined: %s" % p["summary"].splitlines()[0])
+        log("declined %s: %s" % (name, p["summary"].splitlines()[0]))
+    finish_tool(c, p["tool_call_id"], name, args, res)
+    resume = c.pop("resume", {"steps": 0, "t0": time.time()})
+    if process_calls(c, p["calls"], p["index"] + 1):
+        c["resume"] = resume
+        save_conv(c)
+        return
+    c["status"] = "thinking"
+    threading.Thread(target=agent_loop, args=(c, resume["steps"], resume["t0"]), daemon=True).start()
+
+
+# ---------------------------------------------------------------- web UI
+PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><title>Synapse</title>
+<link rel="icon" type="image/png" href="/synapse.png"><link rel="shortcut icon" href="/synapse.png">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#0d0d0f;--side:#141417;--panel:#1c1c21;--line:#26262c;--text:#ececf1;--muted:#8e8ea0;--accent:#4f8cff;--user:#2a2a33}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;background:var(--bg);color:var(--text);display:flex;height:100vh;overflow:hidden}
+#side{width:264px;flex:none;background:var(--side);border-right:1px solid var(--line);display:flex;flex-direction:column}
+.brand{display:flex;align-items:center;gap:9px;padding:16px 16px 10px;font-weight:600;font-size:14px}
+.brand .dot{width:10px;height:10px;border-radius:50%;background:linear-gradient(135deg,#7fb0ff,#4f8cff)}
+#newbtn{margin:4px 12px 10px;padding:8px 12px;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:10px;cursor:pointer;text-align:left;font:inherit;font-size:14px}
+#newbtn:hover{background:#24242b}
+#list{overflow:auto;flex:1;padding:0 8px 8px}
+.ci{padding:8px 10px;cursor:pointer;border-radius:9px;display:flex;justify-content:space-between;gap:6px;align-items:center;margin-bottom:2px}
+.ci:hover{background:#1d1d22}.ci.sel{background:#26262e}
+.ci .tt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px}
+.ci small{color:var(--muted);display:block;font-size:11.5px}
+.ci .x{color:#777;cursor:pointer;visibility:hidden;padding:0 4px}.ci:hover .x{visibility:visible}.ci .x:hover{color:#e57373}
+.sidefoot{padding:10px 16px;border-top:1px solid var(--line);color:var(--muted);font-size:12px}
+#main{flex:1;display:flex;flex-direction:column;min-width:0}
+#hdr{height:52px;flex:none;padding:0 20px;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:16px}
+#title{font-weight:600;font-size:14.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hdrright{display:flex;align-items:center;gap:18px;color:var(--muted);font-size:12.5px;flex:none}
+.hdrright label{cursor:pointer;display:flex;align-items:center;gap:6px;color:var(--text)}
+#meter{display:flex;align-items:center;gap:8px;cursor:default}
+#meter .ring{width:18px;height:18px;border-radius:50%;background:conic-gradient(var(--accent) 0deg,#2e2e36 0deg);-webkit-mask:radial-gradient(circle,transparent 5px,#000 5.5px);mask:radial-gradient(circle,transparent 5px,#000 5.5px)}
+#meter.warn .ring{background:conic-gradient(#e0a43a calc(var(--p)*3.6deg),#2e2e36 0)}
+#meter.hot .ring{background:conic-gradient(#e05a5a calc(var(--p)*3.6deg),#2e2e36 0)}
+#chat{flex:1;overflow:auto;padding:24px 20px 12px}
+.wrap{max-width:780px;margin:0 auto}
+.row{display:flex;margin:0 0 18px}
+.row.u{justify-content:flex-end}
+.bub{max-width:78%;background:var(--user);padding:9px 15px;border-radius:20px;word-wrap:break-word}
+.bub.queued{opacity:.75;border:1px dashed #5a5a6a}
+.qtag{display:block;font-size:11.5px;color:var(--muted);margin-top:3px;text-align:right}
+.a{width:100%;word-wrap:break-word}
+.a.partial{color:#c9c9d4}
+.a p{margin:0 0 10px}.a p:last-child{margin-bottom:0}
+.a h1,.a h2,.a h3,.a h4{margin:14px 0 6px;font-size:1.05em}
+.a ul,.a ol{margin:4px 0 10px;padding-left:24px}
+.a code{background:#23232a;padding:1px 5px;border-radius:5px;font:13px ui-monospace,Consolas,monospace}
+.a pre{background:#16161a;border:1px solid var(--line);border-radius:10px;padding:10px 12px;overflow:auto;margin:8px 0}
+.a pre code{background:none;padding:0}
+.a table{border-collapse:collapse;margin:8px 0;font-size:14px}.a th,.a td{border:1px solid #33333c;padding:4px 9px}
+.a blockquote{margin:6px 0;padding-left:12px;border-left:3px solid #3a3a44;color:#c4c4cf}
+.a a{color:#7fb0ff}
+details.acts{margin:-6px 0 16px;color:var(--muted);font-size:13px}
+details.acts summary{cursor:pointer;list-style:none;display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border:1px solid var(--line);border-radius:999px;background:#15151a}
+details.acts summary::-webkit-details-marker{display:none}
+details.acts summary:before{content:"\25B8";font-size:11px}details.acts[open] summary:before{content:"\25BE"}
+.act{margin:6px 0 0 10px;border-left:2px solid #2c2c34;padding-left:10px}
+.act .an{color:#b9b9c6}.act .ac{font:12px ui-monospace,Consolas,monospace;color:#8e8ea0;white-space:pre-wrap;word-break:break-all}
+.act pre{margin:4px 0 0;max-height:260px;overflow:auto;background:#131317;border-radius:8px;padding:8px;font:12px ui-monospace,Consolas,monospace;white-space:pre-wrap;color:#a8a8b8}
+.sysline{color:var(--muted);font-size:12.5px;margin:-6px 0 14px}
+.sysline.err{color:#e0a0a0}
+.status{display:flex;align-items:center;gap:9px;color:var(--muted);font-size:13.5px;margin:0 0 16px}
+.spin{width:13px;height:13px;border-radius:50%;border:2px solid #3a3a44;border-top-color:var(--accent);animation:sp .8s linear infinite}
+@keyframes sp{to{transform:rotate(360deg)}}
+.pending{margin:0 0 16px;padding:14px;border-radius:12px;background:#2a2212;border:1px solid #8a6a22}
+.pending pre{white-space:pre-wrap;background:#1a1408;padding:8px;border-radius:8px;font:12.5px ui-monospace,Consolas,monospace}
+.pending button{padding:6px 16px;margin-right:8px;border-radius:8px;border:0;cursor:pointer;font-weight:600}
+.ok{background:#2e8b57;color:#fff}.no{background:#8b2e2e;color:#fff}
+#composer{flex:none;padding:6px 20px 18px}
+#cbox{max-width:780px;margin:0 auto;background:var(--panel);border:1px solid #2e2e36;border-radius:24px;padding:10px 10px 10px 18px;display:flex;align-items:flex-end;gap:8px}
+#cbox:focus-within{border-color:#44444f}
+textarea{flex:1;background:transparent;color:var(--text);border:0;outline:none;resize:none;max-height:220px;min-height:26px;padding:4px 0;font:inherit;line-height:1.45}
+.cbtn{width:34px;height:34px;border-radius:50%;border:0;cursor:pointer;display:flex;align-items:center;justify-content:center;flex:none;font-size:16px}
+#send{background:var(--text);color:#111}#send:disabled{opacity:.35;cursor:default}
+#stop{background:#3a2a2a;color:#f0b0b0;display:none}
+#hint{max-width:780px;margin:6px auto 0;text-align:center;color:#66667a;font-size:11.5px;min-height:15px}
+
+/* renders + dictation + notes (2026-12-27) */
+.rcard{margin:0 0 16px;border:1px solid #2f3a55;border-radius:14px;background:#141824;overflow:hidden}
+.rcard .rh{display:flex;align-items:center;gap:10px;padding:10px 14px;flex-wrap:wrap}
+.rcard .rt{font-weight:600;flex:1;min-width:140px}
+.rcard .rd{color:var(--muted);font-size:12.5px;width:100%}
+.rcard button,.rcard a.rbtn,.nbtn{padding:8px 14px;border-radius:9px;border:1px solid #3a4666;background:#1d2436;color:var(--text);cursor:pointer;font:inherit;font-size:13.5px;text-decoration:none;display:inline-flex;align-items:center;gap:6px;min-height:36px}
+.rcard button:hover,.rcard a.rbtn:hover,.nbtn:hover{background:#26304a}
+.rcard iframe{display:block;width:100%;height:420px;border:0;border-top:1px solid #2f3a55;background:#fff;resize:vertical}
+#rdrawer{position:fixed;top:0;right:0;bottom:0;width:62vw;min-width:320px;background:#0f1117;border-left:1px solid var(--line);display:none;flex-direction:column;z-index:50;box-shadow:-8px 0 30px rgba(0,0,0,.5)}
+#rdrawer.open{display:flex}
+#rdrawer.full{width:100vw}
+#rdrawer .rbar,#ndrawer .nbar{display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid var(--line);flex:none}
+#rdrawer .rbar b{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#rdrawer iframe{flex:1;border:0;background:#fff;width:100%}
+#rdrawer .rz{position:absolute;left:-4px;top:0;bottom:0;width:8px;cursor:ew-resize}
+.speakbtn{margin-left:8px;border:1px solid var(--line);background:#15151a;color:var(--muted);border-radius:999px;padding:2px 10px;font-size:12px;cursor:pointer}
+.speakbtn.on{color:#fff;border-color:var(--accent)}
+#mic,#nmic{position:relative}
+#mic{background:#23232c;color:var(--text);font-size:18px;width:40px;height:40px}
+#mic.rec,#nmic.rec,#nrec.rec{background:#b3261e;color:#fff;animation:pulse 1.2s infinite}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(220,60,50,.7)}70%{box-shadow:0 0 0 10px rgba(220,60,50,0)}100%{box-shadow:0 0 0 0 rgba(220,60,50,0)}}
+#interim{max-width:780px;margin:4px auto 0;color:#f0c070;font-size:13px;min-height:0;font-style:italic}
+#notesbtn{padding:6px 12px;border-radius:9px;border:1px solid var(--line);background:var(--panel);color:var(--text);cursor:pointer;font:inherit;font-size:13px}
+#ndrawer{position:fixed;top:0;right:0;bottom:0;width:min(560px,100vw);background:#121318;border-left:1px solid var(--line);display:none;flex-direction:column;z-index:60;box-shadow:-8px 0 30px rgba(0,0,0,.5)}
+#ndrawer.open{display:flex}
+#ndrawer .nbar b{flex:1;font-size:15px}
+.nbody{flex:1;overflow:auto;padding:12px 14px;display:flex;flex-direction:column;gap:10px}
+.nrow{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.nbtn{font-size:15px;min-height:44px;padding:10px 16px}
+.nbtn.primary{background:#2b4a86;border-color:#3d63ad}
+#ntitle{width:100%;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font:inherit;font-size:15px}
+#ntext{flex:1;min-height:240px;width:100%;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:12px;font:inherit;font-size:17px;line-height:1.5;resize:vertical}
+#ninterim{color:#f0c070;font-style:italic;min-height:20px;font-size:15px}
+#nstatus{color:var(--muted);font-size:13px;min-height:18px}
+#nlist{display:flex;flex-direction:column;gap:4px}
+.nitem{display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--line);border-radius:9px;background:#17181e}
+.nitem .nn{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
+.nitem small{color:var(--muted)}
+.nitem button,.nitem a{padding:6px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--text);cursor:pointer;font:inherit;font-size:13px;text-decoration:none}
+#nrecinfo{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+#nrecinfo audio{height:36px;max-width:100%}
+</style></head><body>
+<div id="side"><div class="brand"><span class="dot"></span>Synapse</div><button id="newbtn" onclick="newChat()">+ New chat</button><div id="list"></div><div class="sidefoot" id="host"></div></div>
+<div id="main"><div id="hdr"><span id="title"></span><span class="hdrright"><span id="meter" title="Context used by this chat"><span class="ring"></span><span id="mtxt">Context</span></span><label title="On: commands and file writes run without asking. Off: Approve/Decline cards come back. Secret locations stay blocked either way."><input type="checkbox" id="auto" onchange="setAuto(this.checked)"> Run on its own</label><button id="notesbtn" onclick="toggleNotes()" title="Dictate, record audio notes, and open saved notes">&#127908; Dictate / Notes</button><span id="model"></span></span></div>
+<div id="chat"><div class="wrap" id="wrap"></div></div>
+<div id="composer"><div id="cbox"><textarea id="t" rows="1" placeholder="Message the local agent"></textarea><button class="cbtn" id="mic" onclick="toggleChatMic()" title="Dictate into the message box (click again to stop)" aria-label="Dictate">&#127908;</button><button class="cbtn" id="stop" onclick="stopTurn()" title="Stop the current task">&#9632;</button><button class="cbtn" id="send" onclick="send()" title="Send">&#8593;</button></div><div id="interim"></div><div id="hint"></div></div></div>
+<div id="rdrawer"><div class="rz" id="rrz"></div><div class="rbar"><b id="rtitle"></b><button class="nbtn" onclick="rdFull()">Full screen</button><a class="nbtn" id="rnew" href="#" target="_blank" rel="noopener">Open in browser tab</a><button class="nbtn" onclick="closeRender()">Close</button></div><iframe id="rframe" sandbox="allow-scripts allow-popups allow-forms" title="Rendered page"></iframe></div>
+<div id="ndrawer" role="dialog" aria-label="Dictate and notes">
+ <div class="nbar"><b>Dictate / Notes</b><button class="nbtn" onclick="toggleNotes(false)">Close</button></div>
+ <div class="nbody">
+  <div class="nrow"><button class="nbtn primary" id="nmic" onclick="toggleNoteMic()">&#127908; Start Dictation</button><button class="nbtn" id="nrec" onclick="toggleRecord()">&#9210; Record Audio Note</button></div>
+  <div id="ninterim"></div>
+  <div id="nrecinfo"></div>
+  <input id="ntitle" placeholder="Note title (optional)">
+  <textarea id="ntext" placeholder="Speak or type your note here. You can edit it before saving."></textarea>
+  <div class="nrow"><button class="nbtn" onclick="copyNote()">Copy All</button><button class="nbtn" onclick="saveNote('md')">Save Note (.md)</button><button class="nbtn" onclick="saveNote('docx')">Save as Word (.docx)</button><button class="nbtn primary" onclick="sendNote()">Send to Synapse</button><button class="nbtn" onclick="clearNote()">Clear</button></div>
+  <div id="nstatus"></div>
+  <div style="font-weight:600;margin-top:6px">Saved notes <small id="nfolder" style="color:var(--muted);font-weight:400"></small></div>
+  <div id="nlist"></div>
+ </div>
+</div>
+<script>
+let cur=null, lastSig="", busy=false, openActs={};
+const E=id=>document.getElementById(id);
+function esc(s){return (s||"").replace(/[&<>"]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]})}
+async function api(path,body){const o=body?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:{};const r=await fetch(path,o);const j=await r.json().catch(()=>({}));if(!r.ok&&!j.error)j.error="HTTP "+r.status;return j}
+function inline(s){return s.replace(/\x60([^\x60\n]+)\x60/g,"<code>$1</code>").replace(/\*\*([^*\n]+)\*\*/g,"<b>$1</b>").replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g,"$1<i>$2</i>").replace(/\[([^\]\n]+)\]\((https?:\/\/[^)\s]+)\)/g,'<a href="$2" target="_blank" rel="noopener">$1</a>')}
+function md(src){src=(src||"").replace(/\r/g,"");const parts=src.split(/\x60\x60\x60/);let out="";
+ for(let i=0;i<parts.length;i++){if(i%2===1){let code=parts[i].replace(/^[a-zA-Z0-9_+-]*\n/,"");out+="<pre><code>"+esc(code.replace(/\n$/,""))+"</code></pre>";continue}
+  const lines=parts[i].split("\n");let para=[],list=null,tbl=[];
+  const fp=()=>{if(para.length){out+="<p>"+inline(esc(para.join("\n"))).replace(/\n/g,"<br>")+"</p>";para=[]}};
+  const fl=()=>{if(list){out+="</"+list+">";list=null}};
+  const ft=()=>{if(tbl.length){out+="<table>"+tbl.map((r,k)=>"<tr>"+r.map(c=>(k?"<td>":"<th>")+inline(esc(c))+(k?"</td>":"</th>")).join("")+"</tr>").join("")+"</table>";tbl=[]}};
+  for(const ln of lines){let m;
+   if(/^\s*\|.*\|\s*$/.test(ln)){fp();fl();if(/^\s*\|[\s:|-]+\|\s*$/.test(ln))continue;tbl.push(ln.trim().replace(/^\||\|$/g,"").split("|").map(x=>x.trim()));continue}ft();
+   if((m=ln.match(/^\s*(#{1,4})\s+(.*)$/))){fp();fl();out+="<h"+m[1].length+">"+inline(esc(m[2]))+"</h"+m[1].length+">";continue}
+   if((m=ln.match(/^\s*[-*+]\s+(.*)$/))){fp();if(list!=="ul"){fl();out+="<ul>";list="ul"}out+="<li>"+inline(esc(m[1]))+"</li>";continue}
+   if((m=ln.match(/^\s*\d+[.)]\s+(.*)$/))){fp();if(list!=="ol"){fl();out+="<ol>";list="ol"}out+="<li>"+inline(esc(m[1]))+"</li>";continue}
+   if((m=ln.match(/^\s*>\s?(.*)$/))){fp();fl();out+="<blockquote>"+inline(esc(m[1]))+"</blockquote>";continue}
+   if(/^\s*$/.test(ln)){fp();fl();continue}
+   fl();para.push(ln)}
+  fp();fl();ft()}
+ return out}
+const ACTNAMES={run_command:"Ran command",read_file:"Read file",list_dir:"Listed folder",search_files:"Searched files",file_info:"Checked file",system_info:"Checked system info",write_file:"Wrote file",web_search:"Searched the web",fetch_url:"Read web page",render_page:"Rendered page",list_renders:"Listed rendered pages",office_read:"Read Office file",office_write_excel:"Wrote Excel workbook",office_write_word:"Wrote Word document",office_write_pptx:"Wrote PowerPoint",save_note:"Saved note",list_notes:"Listed notes",github_status:"Checked GitHub repos",github_guard_check:"Ran GitHub guard check",github_commit_push:"Committed to GitHub"};
+function render(d){const items=d.display;let h="",acts=[],ai=0;
+ const flush=()=>{if(!acts.length)return;const k=cur+":"+ai++;const tools=acts.filter(a=>a.role==="tool").length;
+  h+='<details class="acts" data-k="'+k+'"'+(openActs[k]?" open":"")+'><summary>'+(tools?tools+" tool step"+(tools>1?"s":""):acts.length+" action"+(acts.length>1?"s":""))+'</summary>'+acts.map(a=>a.role==="tool"?'<div class="act"><div class="an">'+esc(ACTNAMES[a.tool]||a.tool)+'</div>'+(a.call?'<div class="ac">'+esc(a.call)+'</div>':"")+'<pre>'+esc(a.text)+'</pre></div>':'<div class="act"><div class="an">'+esc(a.text)+'</div></div>').join("")+"</details>";acts=[]};
+ for(const m of items){
+  if(m.role==="tool"||m.role==="approval"){acts.push(m);continue}
+  flush();
+  if(m.role==="render"){const u=String(m.url||"");if(/^\/renders\/[a-z0-9\-]+\.html$/.test(u)){h+='<div class="rcard"><div class="rh"><span class="rt">&#128444; '+esc(m.text)+'</span><button onclick="previewRender(\''+u+'\',this)" data-t="'+esc(m.text)+'">Preview</button><button onclick="openDrawer(\''+u+'\',this.dataset.t)" data-t="'+esc(m.text)+'">Open in side panel</button><a class="rbtn" href="'+u+'" target="_blank" rel="noopener">Open in browser tab</a>'+(m.description?'<span class="rd">'+esc(m.description)+'</span>':"")+'</div></div>'}continue}
+  if(m.role==="user"){h+='<div class="row u"><div><div class="bub'+(m.queued?" queued":"")+'">'+esc(m.text).replace(/\n/g,"<br>")+'</div>'+(m.queued?'<span class="qtag">Received &middot; picked up at the next step</span>':"")+'</div></div>'}
+  else if(m.role==="assistant"||m.role==="assistant_partial"){h+='<div class="row"><div class="a'+(m.role==="assistant_partial"?" partial":"")+'">'+md(m.text)+(m.role==="assistant"&&window.speechSynthesis?'<div><button class="speakbtn" onclick="readAloud(this)">&#128266; Read aloud</button></div>':"")+'</div></div>'}
+  else{h+='<div class="sysline'+(m.role==="error"?" err":"")+'">'+esc(m.text)+'</div>'}}
+ flush();
+ if(d.pending){const p=d.pending;h+='<div class="pending"><b>Approval needed</b>'+(p.elevation?' <span style="color:#ff8080">(asks for administrator/root elevation)</span>':'')+'<div>'+esc(p.action)+' &mdash; '+esc(p.reason)+'</div><pre>'+esc(p.summary)+'</pre>'+(p.model_reason?'<div>Reason given: '+esc(p.model_reason)+'</div>':"")+'<button class="ok" onclick="decide(true)">Approve</button><button class="no" onclick="decide(false)">Decline</button></div>'}
+ else if(d.busy){h+='<div class="status"><span class="spin"></span>'+esc(d.status||"working")+'&hellip;</div>'}
+ return h}
+function fmt(n){return (n||0).toLocaleString()}
+function setMeter(x){const m=E("meter");if(!x||!x.limit){return}const p=Math.min(100,x.used/x.limit*100);m.style.setProperty("--p",p.toFixed(1));
+ m.querySelector(".ring").style.background="conic-gradient("+(p>90?"#e05a5a":p>70?"#e0a43a":"#4f8cff")+" "+(p*3.6).toFixed(1)+"deg,#2e2e36 0)";
+ E("mtxt").textContent=fmt(x.used)+" / "+fmt(x.limit)+" tokens \u00b7 "+fmt(Math.max(0,x.limit-x.used))+" left";
+ m.title="Context for this chat: "+fmt(x.used)+" used of "+fmt(x.limit)+" tokens ("+p.toFixed(1)+"%), "+fmt(Math.max(0,x.limit-x.used))+" left. "+(x.exact?"Measured by Qwen on the last request.":"Estimated.")+(x.server?" Qwen server context: "+fmt(x.server)+".":"")+(x.trimmed?" Older turns beyond the limit are left out of what Qwen sees.":"")}
+async function refreshList(){const d=await api("/api/chats");E("host").textContent=d.host+" | "+d.os;E("model").textContent=d.model;if(typeof d.auto_approve==="boolean"&&document.activeElement!==E("auto"))E("auto").checked=d.auto_approve;
+ E("list").innerHTML=d.chats.map(function(c){return '<div class="ci '+(c.id===cur?"sel":"")+'" onclick="open_(\''+c.id+'\')"><span style="min-width:0"><span class="tt" style="display:block">'+esc(c.title)+'</span><small>'+esc(c.updated)+(c.busy?" &middot; working":"")+(c.pending?" &middot; needs approval":"")+'</small></span><span class="x" onclick="event.stopPropagation();del(\''+c.id+'\')" title="Delete chat">&#10005;</span></div>'}).join("");
+ const me=d.chats.find(c=>c.id===cur);E("title").textContent=me?me.title:""}
+function remember(id){try{if(id)localStorage.setItem("syn_cur",id);else localStorage.removeItem("syn_cur")}catch(e){}}
+async function open_(id){cur=id;remember(id);lastSig="";await refresh();await refreshList()}
+async function newChat(){const d=await api("/api/new",{});cur=d.id;remember(d.id);lastSig="";await refresh();await refreshList();E("t").focus()}
+async function del(id){if(!confirm("Delete this chat?"))return;await api("/api/delete",{id:id});if(cur===id){cur=null;remember(null)}lastSig="";await refresh();await refreshList()}
+async function refresh(){if(!cur){const d=await api("/api/chats");let saved=null;try{saved=localStorage.getItem("syn_cur")}catch(e){}
+  if(saved&&(d.chats.some(c=>c.id===saved)||!(await api("/api/chat?id="+encodeURIComponent(saved))).error)){cur=saved}
+  else if(d.chats.length){cur=d.chats[0].id}else{await newChat();return}
+  remember(cur)}
+ const d=await api("/api/chat?id="+encodeURIComponent(cur));if(d.error){cur=null;return}
+ busy=!!d.busy;E("stop").style.display=(d.busy&&!d.pending)?"flex":"none";setMeter(d.context);
+ const sig=JSON.stringify([d.display,d.pending,d.busy,d.status]);if(sig===lastSig)return;lastSig=sig;
+ const ch=E("chat");const atBottom=ch.scrollHeight-ch.scrollTop-ch.clientHeight<80;
+ document.querySelectorAll("details.acts").forEach(x=>{openActs[x.dataset.k]=x.open});
+ E("wrap").innerHTML=render(d);if(atBottom)ch.scrollTop=ch.scrollHeight;}
+function grow(){const t=E("t");t.style.height="auto";t.style.height=Math.min(t.scrollHeight,220)+"px"}
+async function send(){const t=E("t").value.trim();if(!t||!cur)return;const wasBusy=busy;const r=await api("/api/send",{id:cur,text:t});if(r.error){E("hint").textContent=r.error;return}E("t").value="";grow();
+ E("hint").textContent=r.queued?"Received. The agent will pick it up at its next step.":"";if(r.queued)setTimeout(()=>{if(E("hint").textContent.startsWith("Received"))E("hint").textContent=""},6000);
+ lastSig="";await refresh();await refreshList()}
+async function setAuto(on){await api("/api/settings",{auto_approve:on});await refreshList()}
+async function decide(ok){await api("/api/approve",{id:cur,approve:ok});lastSig="";await refresh()}
+async function stopTurn(){if(cur){await api("/api/stop",{id:cur});lastSig="";await refresh()}}
+E("t").addEventListener("input",grow);
+E("t").addEventListener("keydown",function(e){if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();send()}});
+
+// ---------------- rendered pages (2026-12-27)
+function previewRender(u,btn){const card=btn.closest(".rcard");let f=card.querySelector("iframe");
+ if(f){f.remove();btn.textContent="Preview";return}
+ f=document.createElement("iframe");f.src=u;f.sandbox="allow-scripts allow-popups allow-forms";f.title="Rendered page";card.appendChild(f);btn.textContent="Hide preview"}
+function openDrawer(u,t){E("rframe").src=u;E("rtitle").textContent=t||"Rendered page";E("rnew").href=u;E("rdrawer").classList.add("open")}
+function closeRender(){E("rdrawer").classList.remove("open","full");E("rframe").src="about:blank"}
+function rdFull(){E("rdrawer").classList.toggle("full")}
+(function(){const rz=E("rrz");let drag=false;rz.addEventListener("mousedown",e=>{drag=true;e.preventDefault()});
+ window.addEventListener("mousemove",e=>{if(drag){E("rdrawer").style.width=Math.max(320,window.innerWidth-e.clientX)+"px"}});
+ window.addEventListener("mouseup",()=>{drag=false})})();
+// ---------------- dictation, audio notes, read aloud (2026-12-27)
+const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+let dict=null, dictTarget=null, dictBase="";
+function speechErr(msg){E("hint").textContent=msg;E("nstatus").textContent=msg}
+function stopDict(){if(dict){const d=dict;dict=null;try{d.stop()}catch(e){}}dictTarget=null;E("mic").classList.remove("rec");E("nmic").classList.remove("rec");E("nmic").innerHTML="&#127908; Start Dictation";E("interim").textContent="";E("ninterim").textContent=""}
+function joinText(a,b){if(!b)return a;if(!a)return b;return a+(/\s$/.test(a)||/^[\s.,!?;:]/.test(b)?"":" ")+b}
+function startDict(target){
+ if(!SR){speechErr("Speech recognition isn't available in this browser. Open Synapse in Microsoft Edge or Chrome.");return}
+ if(dict&&dictTarget===target){stopDict();return}
+ stopDict();
+ const box=target==="chat"?E("t"):E("ntext");
+ dictBase=box.value; dictTarget=target;
+ const r=new SR();r.continuous=true;r.interimResults=true;r.lang="en-US";
+ let finalText="";
+ r.onresult=function(ev){let interim="";for(let i=ev.resultIndex;i<ev.results.length;i++){const t=ev.results[i][0].transcript;if(ev.results[i].isFinal)finalText=joinText(finalText,t.trim());else interim+=t}
+  box.value=joinText(dictBase,finalText);if(target==="chat"){grow();E("interim").textContent=interim?"… "+interim:""}else{E("ninterim").textContent=interim?"… "+interim:""}};
+ r.onerror=function(ev){if(ev.error==="not-allowed"||ev.error==="service-not-allowed"){speechErr("Microphone access was blocked. Allow the microphone for this page and try again.")}else if(ev.error!=="no-speech"&&ev.error!=="aborted"){speechErr("Dictation error: "+ev.error)}};
+ r.onend=function(){ if(dict===r&&dictTarget===target){ try{r.start();return}catch(e){} } if(dict===r)stopDict(); };
+ dict=r;
+ try{r.start()}catch(e){speechErr("Could not start dictation: "+e.message);dict=null;return}
+ if(target==="chat")E("mic").classList.add("rec");else{E("nmic").classList.add("rec");E("nmic").textContent="■ Stop Dictation"}
+}
+function toggleChatMic(){startDict("chat")}
+function toggleNoteMic(){startDict("note")}
+let mediaRec=null, recChunks=[], recStream=null;
+async function toggleRecord(){
+ const b=E("nrec");
+ if(mediaRec&&mediaRec.state==="recording"){mediaRec.stop();return}
+ if(!navigator.mediaDevices||!window.MediaRecorder){E("nstatus").textContent="Audio recording isn't supported in this browser.";return}
+ try{recStream=await navigator.mediaDevices.getUserMedia({audio:true})}catch(e){E("nstatus").textContent="Microphone access was blocked or no microphone was found.";return}
+ recChunks=[];const mime=MediaRecorder.isTypeSupported("audio/webm;codecs=opus")?"audio/webm;codecs=opus":(MediaRecorder.isTypeSupported("audio/webm")?"audio/webm":"");
+ mediaRec=mime?new MediaRecorder(recStream,{mimeType:mime}):new MediaRecorder(recStream);
+ mediaRec.ondataavailable=e=>{if(e.data&&e.data.size)recChunks.push(e.data)};
+ mediaRec.onstop=async function(){b.classList.remove("rec");b.innerHTML="&#9210; Record Audio Note";recStream.getTracks().forEach(t=>t.stop());
+  const type=mediaRec.mimeType||"audio/webm";const blob=new Blob(recChunks,{type:type});
+  const ext=type.indexOf("ogg")>=0?".ogg":type.indexOf("mp4")>=0?".m4a":".webm";
+  const title=(E("ntitle").value.trim()||"audio note");
+  E("nstatus").textContent="Saving audio note…";
+  try{const q="/api/notes/audio?name="+encodeURIComponent(title+ext);const r=await fetch(q,{method:"POST",headers:{"Content-Type":type},body:blob});const j=await r.json();
+   if(!j.ok){E("nstatus").textContent="Could not save audio: "+(j.error||r.status);return}
+   let msg="Saved audio note: "+j.path;
+   const txt=E("ntext").value.trim();
+   if(txt){const s=await api("/api/notes/save",{title:title,content:txt,format:"md"});if(s.ok)msg+=" (transcript saved as a note)"}
+   E("nstatus").textContent=msg;
+   E("nrecinfo").innerHTML="";const a=document.createElement("audio");a.controls=true;a.src=URL.createObjectURL(blob);E("nrecinfo").appendChild(a);
+   loadNotes()}catch(e){E("nstatus").textContent="Could not save audio: "+e.message}};
+ mediaRec.start();b.classList.add("rec");b.textContent="■ Stop Recording";E("nstatus").textContent="Recording audio note…"}
+async function copyNote(){const t=E("ntext").value;if(!t){E("nstatus").textContent="Nothing to copy.";return}
+ try{await navigator.clipboard.writeText(t)}catch(e){const n=E("ntext");n.select();document.execCommand("copy")}
+ E("nstatus").textContent="Copied to the clipboard."}
+async function saveNote(fmt){const content=E("ntext").value;if(!content.trim()){E("nstatus").textContent="The note is empty.";return}
+ const r=await api("/api/notes/save",{title:E("ntitle").value.trim(),content:content,format:fmt});
+ E("nstatus").textContent=r.ok?r.result:("Could not save: "+(r.error||"error"));if(r.ok)loadNotes()}
+async function sendNote(){const t=E("ntext").value.trim();if(!t||!cur)return;stopDict();
+ const title=E("ntitle").value.trim();const r=await api("/api/send",{id:cur,text:(title?title+"\n\n":"")+t});
+ if(r.error){E("nstatus").textContent=r.error;return}
+ E("nstatus").textContent=r.queued?"Sent. Synapse will pick it up at its next step.":"Sent to Synapse.";toggleNotes(false);lastSig="";await refresh();await refreshList()}
+function clearNote(){stopDict();E("ntext").value="";E("ntitle").value="";E("nstatus").textContent="";E("nrecinfo").innerHTML=""}
+function toggleNotes(open){const d=E("ndrawer");const on=(open===undefined)?!d.classList.contains("open"):open;d.classList.toggle("open",on);if(on){loadNotes();E("ntext").focus()}else if(dictTarget==="note")stopDict()}
+async function loadNotes(){const d=await api("/api/notes");E("nfolder").textContent=d.folder||"";
+ E("nlist").innerHTML=(d.notes||[]).map(n=>{const nm=esc(n.name).replace(/'/g,"&#39;");const when=esc((n.modified||"").replace("T"," ").slice(0,16));
+  if(n.kind==="audio")return '<div class="nitem"><span class="nn" title="'+nm+'">&#127925; '+esc(n.name)+'</span><small>'+when+'</small><audio controls preload="none" src="/api/notes?name='+encodeURIComponent(n.name)+'" style="height:30px;max-width:220px"></audio></div>';
+  return '<div class="nitem"><span class="nn" title="'+nm+'" onclick="openNote(\''+nm.replace(/&#39;/g,"\\'")+'\')">&#128196; '+esc(n.name)+'</span><small>'+when+'</small><button onclick="openNote(this.dataset.n)" data-n="'+nm+'">Open</button><button onclick="copySaved(this.dataset.n)" data-n="'+nm+'">Copy</button></div>'}).join("")||'<div style="color:var(--muted)">No saved notes yet.</div>'}
+async function openNote(n){const d=await api("/api/notes?name="+encodeURIComponent(n));if(d.error){E("nstatus").textContent=d.error;return}
+ E("ntext").value=(d.content||"").replace(/^# .*\n\n/,"");E("ntitle").value=n.replace(/^\d{4}-\d{2}-\d{2} \d{4} /,"").replace(/\.(md|txt|docx)$/,"");E("nstatus").textContent="Opened "+n}
+async function copySaved(n){const d=await api("/api/notes?name="+encodeURIComponent(n));if(d.error)return;try{await navigator.clipboard.writeText(d.content||"")}catch(e){}E("nstatus").textContent="Copied "+n}
+let speakingBtn=null;
+function readAloud(btn){const ss=window.speechSynthesis;if(!ss)return;
+ if(speakingBtn===btn){ss.cancel();btn.classList.remove("on");btn.innerHTML="&#128266; Read aloud";speakingBtn=null;return}
+ ss.cancel();if(speakingBtn){speakingBtn.classList.remove("on");speakingBtn.innerHTML="&#128266; Read aloud"}
+ const box=btn.closest(".a").cloneNode(true);box.querySelectorAll(".speakbtn").forEach(x=>x.remove());
+ const u=new SpeechSynthesisUtterance(box.innerText.trim());u.lang="en-US";
+ u.onend=u.onerror=function(){btn.classList.remove("on");btn.innerHTML="&#128266; Read aloud";if(speakingBtn===btn)speakingBtn=null};
+ speakingBtn=btn;btn.classList.add("on");btn.innerHTML="&#9632; Stop reading";ss.speak(u)}
+document.addEventListener("keydown",function(e){if(e.key==="Escape"){closeRender()}});
+refreshList();refresh();setInterval(refresh,1000);setInterval(refreshList,5000);
+</script></body></html>"""
+
+
+if synapse_extras:
+    synapse_extras.init(sys.modules[__name__])
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "LocalQwenAgent/" + VERSION
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _local_ok(self):
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]").lower()
+        if host not in ("127.0.0.1", "localhost"):
+            return False
+        origin = self.headers.get("Origin")
+        if origin and not re.match(r"^http://(127\.0\.0\.1|localhost)(:\d+)?$", origin):
+            return False
+        return True
+
+    def _send(self, code, body, ctype="application/json", frame="DENY"):
+        if not isinstance(body, (bytes, bytearray)):
+            body = json.dumps(body, ensure_ascii=False).encode("utf-8") if ctype == "application/json" else body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", frame)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if not self._local_ok():
+            return self._send(403, {"error": "local only"})
+        u = urlparse(self.path)
+        if u.path == "/":
+            return self._send(200, PAGE, "text/html")
+        if u.path in ("/synapse.png", "/favicon.ico"):
+            try:
+                with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "synapse.png"), "rb") as f:
+                    return self._send(200, f.read(), "image/png")
+            except OSError:
+                return self._send(404, {"error": "no icon"})
+        if u.path == "/api/health":
+            return self._send(200, {"ok": True, "pid": os.getpid(), "version": VERSION})
+        if synapse_extras and u.path.startswith("/renders/"):
+            fp = synapse_extras.render_file(urllib.parse.unquote(u.path[len("/renders/"):]))
+            if not fp:
+                return self._send(404, {"error": "no such render"})
+            with open(fp, "rb") as f:
+                return self._send(200, f.read(), "text/html", frame="SAMEORIGIN")
+        if synapse_extras and u.path == "/api/renders":
+            return self._send(200, {"renders": synapse_extras.list_renders_data()})
+        if synapse_extras and u.path == "/api/notes":
+            q = parse_qs(u.query)
+            if q.get("name"):
+                ctype, data = synapse_extras.read_note(q["name"][0])
+                if data is None:
+                    return self._send(404, {"error": "no such note"})
+                if isinstance(data, str):
+                    return self._send(200, {"name": q["name"][0], "content": data})
+                return self._send(200, data, ctype.split("/")[0] + "/" + ctype.split("/")[1])
+            return self._send(200, {"folder": synapse_extras.notes_dir(), "notes": synapse_extras.list_notes_data()})
+        if u.path == "/api/chats":
+            with LOCK:
+                chats = sorted(CONVS.values(), key=lambda c: c["updated"], reverse=True)
+                return self._send(200, {"host": socket.gethostname(), "os": platform.system() + " " + platform.release(),
+                                        "model": "Qwen " + CFG["model"] + " on the model server", "auto_approve": auto_approve_on(),
+                                        "chats": [{"id": c["id"], "title": c["title"], "updated": c["updated"].replace("T", " ")[:16],
+                                                   "pending": bool(c.get("pending")), "busy": bool(c["busy"])} for c in chats if c["display"]]})
+        if u.path == "/api/chat":
+            cid = parse_qs(u.query).get("id", [""])[0]
+            server_ctx()
+            with LOCK:
+                c = CONVS.get(cid)
+                if not c:
+                    return self._send(404, {"error": "no such chat"})
+                p = c.get("pending")
+                return self._send(200, {"id": cid, "display": c["display"], "busy": c["busy"], "status": c["status"],
+                                        "queued": len(c.get("steer") or []), "context": context_info(c),
+                                        "pending": {k: p.get(k) for k in ("action", "summary", "reason", "model_reason", "elevation")} if p else None})
+        return self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        if not self._local_ok():
+            return self._send(403, {"error": "local only"})
+        n = int(self.headers.get("Content-Length") or 0)
+        path = self.path.split("?")[0]
+        if synapse_extras and path == "/api/notes/audio":
+            if n <= 0 or n > 200 * 1024 * 1024:
+                return self._send(400, {"error": "empty or too large audio"})
+            raw = self.rfile.read(n)
+            q = parse_qs(urlparse(self.path).query)
+            ctype = (self.headers.get("Content-Type") or "").lower()
+            transcript = ""
+            name = q.get("name", [""])[0]
+            if "json" in ctype:
+                try:
+                    j = json.loads(raw.decode("utf-8"))
+                    import base64 as _b64
+                    raw = _b64.b64decode(j.get("data_base64") or j.get("audio") or "")
+                    transcript = str(j.get("transcript") or "")
+                    name = name or str(j.get("filename") or "")
+                except Exception:
+                    return self._send(400, {"error": "bad audio JSON"})
+            else:
+                transcript = urllib.parse.unquote(q.get("transcript", [""])[0])
+                if not name:
+                    name = "audio.ogg" if "ogg" in ctype else "audio.wav" if "wav" in ctype else "audio.webm"
+            saved, tp = synapse_extras.save_audio(raw, name, transcript)
+            if not saved:
+                return self._send(400, {"error": tp})
+            log("saved audio note %s" % saved)
+            return self._send(200, {"ok": True, "path": saved, "transcript_path": tp or None, "name": os.path.basename(saved)})
+        try:
+            body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+        except ValueError:
+            body = {}
+        with LOCK:
+            if synapse_extras and path == "/api/notes/save":
+                content = str(body.get("content") or "")
+                if not content.strip():
+                    return self._send(400, {"error": "empty note"})
+                res = synapse_extras.save_note(body.get("title") or "", content, body.get("format") or "md")
+                if res.startswith("ERROR"):
+                    return self._send(400, {"error": res})
+                return self._send(200, {"ok": True, "result": res, "folder": synapse_extras.notes_dir()})
+            if path == "/api/new":
+                c = new_conv()
+                return self._send(200, {"id": c["id"]})
+            if path == "/api/stop-server":
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return self._send(200, {"ok": True})
+            if path == "/api/settings":
+                if "auto_approve" in body:
+                    set_auto_approve(bool(body.get("auto_approve")))
+                return self._send(200, {"ok": True, "auto_approve": auto_approve_on()})
+            if path == "/api/delete":
+                if body.get("id"):
+                    delete_conv(body["id"])
+                return self._send(200, {"ok": True})
+            c = CONVS.get(body.get("id", ""))
+            if not c:
+                return self._send(404, {"error": "no such chat"})
+            if path == "/api/send":
+                text = (body.get("text") or "").strip()
+                if not text:
+                    return self._send(400, {"error": "empty"})
+                st = stopctl.parse_stop(text)
+                if st is not None and (c["busy"] or c.get("pending")):
+                    disp(c, "user", text)
+                    was = request_stop(c, st, "message")
+                    note = ("Stopping the current task and starting the new request." if st["prompt"] else
+                            "Stopping the current task and starting the next queued message." if st["next"] else
+                            "Stopping the current task.")
+                    disp(c, "note", note)
+                    c["updated"] = now_iso()
+                    save_conv(c)
+                    return self._send(200, {"ok": True, "queued": False, "stopped": True})
+                if st is not None and st["prompt"]:
+                    text = st["prompt"]
+                elif st is not None:
+                    disp(c, "user", text)
+                    disp(c, "note", "Nothing is running in this chat.")
+                    save_conv(c)
+                    return self._send(200, {"ok": True, "queued": False})
+                if c["busy"] or c.get("pending"):
+                    c.setdefault("steer", []).append(text)
+                    disp(c, "user", text, queued=True)
+                    if c["title"] == "New chat":
+                        c["title"] = text.splitlines()[0][:60] or "Chat"
+                    c["updated"] = now_iso()
+                    save_conv(c)
+                    log("queued mid-task message for chat %s" % c["id"])
+                    return self._send(200, {"ok": True, "queued": True})
+                start_turn(c, text)
+                return self._send(200, {"ok": True, "queued": False})
+            if path == "/api/approve":
+                if not c.get("pending"):
+                    return self._send(409, {"error": "nothing pending"})
+                resolve_approval(c, bool(body.get("approve")))
+                return self._send(200, {"ok": True})
+            if path == "/api/stop":
+                was = request_stop(c, {"switch": False, "next": bool(body.get("start_next")), "prompt": None}, "button")
+                if was:
+                    disp(c, "note", "Stopping...")
+                return self._send(200, {"ok": True, "stopped": was})
+        return self._send(404, {"error": "not found"})
+
+
+def port_alive(port):
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/api/health" % port, timeout=2) as r:
+            return json.loads(r.read().decode())
+    except Exception:
+        return None
+
+
+def open_ui(url):
+    try:
+        if IS_WIN:
+            for exe in (os.path.expandvars(r"%ProgramFiles%\BraveSoftware\Brave-Browser\Application\brave.exe"),
+                        os.path.expandvars(r"%ProgramFiles(x86)%\BraveSoftware\Brave-Browser\Application\brave.exe"),
+                        os.path.expandvars(r"%LocalAppData%\BraveSoftware\Brave-Browser\Application\brave.exe"),
+                        os.path.expandvars(r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe"),
+                        os.path.expandvars(r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe")):
+                if os.path.exists(exe):
+                    subprocess.Popen([exe, "--app=" + url])
+                    return
+            os.startfile(url)
+            return
+        for exe in ("brave-browser", "brave", "google-chrome", "chromium"):
+            p = shutil.which(exe)
+            if p:
+                subprocess.Popen([p, "--app=" + url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                return
+        subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception as e:
+        log("open ui failed: %r" % e)
+
+
+def main():
+    private_dir(DATA_DIR)
+    private_dir(CHAT_DIR)
+    args = sys.argv[1:]
+    port = int(CFG.get("port", 8770))
+    if "--port" in args:
+        port = int(args[args.index("--port") + 1])
+    if "--stop" in args:
+        if port_alive(port):
+            urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:%d/api/stop-server" % port, data=b"{}",
+                                                          headers={"Content-Type": "application/json"}), timeout=3).read()
+            print("Local Qwen agent stopped.")
+        else:
+            print("Local Qwen agent is not running.")
+        return
+    if "--check" in args:
+        ep, err = pick_endpoint()
+        print("Qwen reachable via %s (%s)" % (ep.get("name"), ep["url"]) if ep else "Qwen NOT reachable: %s" % err)
+        return
+    url = "http://127.0.0.1:%d/" % port
+    if not port_alive(port):
+        load_convs()
+        try:
+            srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        except OSError as e:
+            print("Cannot listen on 127.0.0.1:%d: %s" % (port, e))
+            return
+        log("started pid %d port %d" % (os.getpid(), port))
+        if "--no-browser" not in args:
+            open_ui(url)
+        if "--serve" in args:
+            print("Local Qwen agent serving at %s" % url, flush=True)
+        try:
+            srv.serve_forever()
+        finally:
+            log("stopped")
+        return
+    if "--no-browser" not in args:
+        open_ui(url)
+    else:
+        print("Already running at %s" % url)
+
+
+if __name__ == "__main__":
+    main()

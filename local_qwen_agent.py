@@ -118,6 +118,29 @@ def load_config():
 CFG = load_config()
 
 
+def _expand_user_dir(value):
+    value = os.path.expandvars(os.path.expanduser(str(value).strip()))
+    return os.path.abspath(value) if value else ""
+
+
+def configured_data_dir(key, env_name, default):
+    """Optional per-user folder override (chats_dir / renders_dir) from THIS user's config.json, then env.
+    config.json lives in the per-user data folder, so other accounts on a shared computer keep their own folders."""
+    value = CFG.get(key) if isinstance(CFG, dict) else None
+    if not (isinstance(value, str) and value.strip()):
+        value = os.environ.get(env_name, "")
+    if isinstance(value, str) and value.strip():
+        path = _expand_user_dir(value)
+        if path:
+            return path
+    return default
+
+
+# Cross-platform sync (2026-12-27): point chats_dir / renders_dir at a synced folder (e.g. Nextcloud).
+CHAT_DIR = configured_data_dir("chats_dir", "SYNAPSE_CHATS_DIR", CHAT_DIR)
+RENDERS_DIR = configured_data_dir("renders_dir", "SYNAPSE_RENDERS_DIR", os.path.join(DATA_DIR, "renders"))
+
+
 def auto_approve_on():
     """Run-on-its-own mode: actions that would ask for approval run directly. Read fresh from config.json each time."""
     try:
@@ -949,6 +972,14 @@ def new_conv():
     return c
 
 
+CHAT_STAMP = {}  # chat id -> (st_mtime_ns, st_size) as last loaded from or saved to disk
+
+
+def _chat_stamp(path):
+    st = os.stat(path)
+    return (st.st_mtime_ns, st.st_size)
+
+
 def save_conv(c):
     if not c["display"]:
         return
@@ -956,7 +987,29 @@ def save_conv(c):
     data = {k: c[k] for k in ("id", "title", "created", "updated", "messages", "display")}
     pend = c.get("pending")
     data["pending"] = {k: pend.get(k) for k in ("action", "summary", "reason", "created")} if pend else None
-    write_private(os.path.join(CHAT_DIR, c["id"] + ".json"), json.dumps(data, ensure_ascii=False, indent=1))
+    final = os.path.join(CHAT_DIR, c["id"] + ".json")
+    # Hidden unique temp name + atomic replace, so a sync client never picks up a half-written chat.
+    tmp = os.path.join(CHAT_DIR, ".tmp-%s-%d-%s" % (c["id"], os.getpid(), secrets.token_hex(4)))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data, ensure_ascii=False, indent=1))
+        os.replace(tmp, final)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    if not IS_WIN:
+        try:
+            os.chmod(final, 0o600)
+        except OSError:
+            pass
+    try:
+        CHAT_STAMP[c["id"]] = _chat_stamp(final)
+    except OSError:
+        pass
 
 
 def fix_dangling(c, why):
@@ -970,26 +1023,86 @@ def fix_dangling(c, why):
                     answered.add(tc["id"])
 
 
-def load_convs():
-    private_dir(CHAT_DIR)
-    for fn in os.listdir(CHAT_DIR):
-        if not fn.endswith(".json"):
-            continue
+def _chat_file_ok(fn):
+    """Real chat files only: skip hidden/temp files (.tmp-...) and sync conflict copies."""
+    low = fn.lower()
+    if not low.endswith(".json") or fn.startswith(".") or fn.startswith("~"):
+        return False
+    return "_conflict-" not in low and "conflicted copy" not in low and not low.endswith(".tmp.json")
+
+
+def _conv_from_disk(d, startup=False):
+    c = {"id": d["id"], "title": d.get("title", "Chat"), "created": d.get("created", ""), "updated": d.get("updated", ""),
+         "messages": d.get("messages", []), "display": d.get("display", []), "pending": None, "busy": False, "status": "", "stop": False, "steer": []}
+    if d.get("pending"):
+        c["display"].append({"role": "note", "text": "The agent restarted before this was approved, so it was not run: %s" % d["pending"].get("summary", "")})
+    fix_dangling(c, "Not run: the agent restarted or the turn was interrupted." if startup
+                 else "Not run: the turn was interrupted before it finished.")
+    return c
+
+
+def _conv_in_use(c):
+    return bool(c.get("busy") or c.get("running") or c.get("pending"))
+
+
+def sync_chats_from_disk(startup=False):
+    """Live reload: pick up chats created, changed or deleted on disk (e.g. synced from another computer).
+    Chats running a turn or waiting for approval are left alone. Unreadable/half-synced files are skipped."""
+    with LOCK:
         try:
-            with open(os.path.join(CHAT_DIR, fn), encoding="utf-8") as f:
-                d = json.load(f)
-        except (OSError, ValueError):
-            continue
-        c = {"id": d["id"], "title": d.get("title", "Chat"), "created": d.get("created", ""), "updated": d.get("updated", ""),
-             "messages": d.get("messages", []), "display": d.get("display", []), "pending": None, "busy": False, "status": "", "stop": False, "steer": []}
-        if d.get("pending"):
-            c["display"].append({"role": "note", "text": "The agent restarted before this was approved, so it was not run: %s" % d["pending"].get("summary", "")})
-        fix_dangling(c, "Not run: the agent restarted or the turn was interrupted.")
-        CONVS[c["id"]] = c
+            private_dir(CHAT_DIR)
+            names = os.listdir(CHAT_DIR)
+        except OSError as e:
+            log("chat sync: cannot list %s: %r" % (CHAT_DIR, e))
+            return
+        present = set()
+        for fn in names:
+            if not _chat_file_ok(fn):
+                continue
+            path = os.path.join(CHAT_DIR, fn)
+            present.add(fn[:-5])
+            try:
+                stamp = _chat_stamp(path)
+                with open(path, encoding="utf-8") as f:
+                    d = json.load(f)
+                if not isinstance(d, dict) or not isinstance(d.get("id"), str) or not d.get("id"):
+                    raise ValueError("missing chat id")
+            except (OSError, ValueError, TypeError) as e:
+                log("chat sync: skipped unreadable %s: %r" % (fn, e))
+                continue
+            cid = d["id"]
+            present.add(cid)
+            cur = CONVS.get(cid)
+            if cur is not None and CHAT_STAMP.get(cid) == stamp:
+                continue
+            if cur is not None and _conv_in_use(cur):
+                continue
+            try:
+                fresh = _conv_from_disk(d, startup)
+            except Exception as e:
+                log("chat sync: skipped malformed %s: %r" % (fn, e))
+                continue
+            CONVS[cid] = fresh
+            CHAT_STAMP[cid] = stamp
+        for cid in list(CHAT_STAMP):
+            if cid in present:
+                continue
+            if os.path.exists(os.path.join(CHAT_DIR, cid + ".json")):
+                continue
+            cur = CONVS.get(cid)
+            if cur is not None and _conv_in_use(cur):
+                continue
+            CONVS.pop(cid, None)
+            CHAT_STAMP.pop(cid, None)
+
+
+def load_convs():
+    sync_chats_from_disk(startup=True)
 
 
 def delete_conv(cid):
     CONVS.pop(cid, None)
+    CHAT_STAMP.pop(cid, None)
     try:
         os.remove(os.path.join(CHAT_DIR, cid + ".json"))
     except OSError:
@@ -2567,14 +2680,17 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/settings":
             return self._send(200, synapse_providers.public_settings(CFG))
         if u.path == "/api/chats":
+            sync_chats_from_disk()
             with LOCK:
                 chats = sorted(CONVS.values(), key=lambda c: c["updated"], reverse=True)
                 return self._send(200, {"host": socket.gethostname(), "os": platform.system() + " " + platform.release(),
                                         "model": synapse_providers.model_label(CFG), "auto_approve": auto_approve_on(),
                                         "chats": [{"id": c["id"], "title": c["title"], "updated": c["updated"].replace("T", " ")[:16],
                                                    "pending": bool(c.get("pending")), "busy": bool(c["busy"])} for c in chats if c["display"]]})
-        if u.path == "/api/chat":
-            cid = parse_qs(u.query).get("id", [""])[0]
+        if u.path == "/api/chat" or u.path.startswith("/api/chats/"):
+            cid = urllib.parse.unquote(u.path[len("/api/chats/"):]) if u.path.startswith("/api/chats/") \
+                else parse_qs(u.query).get("id", [""])[0]
+            sync_chats_from_disk()
             server_ctx()
             with LOCK:
                 c = CONVS.get(cid)
@@ -2655,6 +2771,8 @@ class Handler(BaseHTTPRequestHandler):
                 if body.get("id"):
                     delete_conv(body["id"])
                 return self._send(200, {"ok": True})
+            if path in ("/api/send", "/api/approve", "/api/stop"):
+                sync_chats_from_disk()  # pick up turns saved by another computer before appending
             c = CONVS.get(body.get("id", ""))
             if not c:
                 return self._send(404, {"error": "no such chat"})

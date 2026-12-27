@@ -54,7 +54,9 @@ def _iso():
 
 # ------------------------------------------------------------------ folders
 def renders_dir():
-    return os.path.join(H.DATA_DIR, "renders")
+    """Per-user renders folder: renders_dir from this user's config.json when set (e.g. a synced Nextcloud folder)."""
+    rd = getattr(H, "RENDERS_DIR", None)
+    return rd or os.path.join(H.DATA_DIR, "renders")
 
 
 def documents_dir():
@@ -421,6 +423,21 @@ def _save_index(idx):
     H.write_private(_index_path(), json.dumps(idx, indent=1, ensure_ascii=False))
 
 
+def _write_render_html(path, body):
+    """Write via a hidden temp file + atomic replace so a sync client never copies a partial page."""
+    tmp = os.path.join(os.path.dirname(path), ".tmp-%s-%d-%s" % (os.path.basename(path), os.getpid(), secrets.token_hex(4)))
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(body)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def render_page(title, html=None, description="", source_path=None, mode=None):
     title = str(title or "").strip()[:160] or "Rendered page"
     description = str(description or "").strip()[:600]
@@ -446,8 +463,7 @@ def render_page(title, html=None, description="", source_path=None, mode=None):
     rid = "%s-%s-%s" % (_safe_name(title, "page", 40).lower(), _now().strftime("%Y%m%d-%H%M%S"), secrets.token_hex(2))
     rid = re.sub(r"[^a-z0-9\-]", "-", rid)
     H.private_dir(renders_dir())
-    with open(os.path.join(renders_dir(), rid + ".html"), "w", encoding="utf-8") as f:
-        f.write(body)
+    _write_render_html(os.path.join(renders_dir(), rid + ".html"), body)
     with _LOCK:
         idx = _load_index()
         idx.append({"id": rid, "title": title, "description": description, "created": _iso(), "bytes": len(body.encode("utf-8")),
@@ -460,8 +476,30 @@ def render_page(title, html=None, description="", source_path=None, mode=None):
 
 
 def list_renders_data():
+    rd = renders_dir()
     idx = [e for e in _load_index() if RENDER_ID_RE.match(str(e.get("id", "")))
-           and os.path.isfile(os.path.join(renders_dir(), e["id"] + ".html"))]
+           and os.path.isfile(os.path.join(rd, e["id"] + ".html"))]
+    # Renders synced from another computer may be missing from this index.json (or the index may
+    # have been overwritten by a sync conflict); list any .html on disk that the index does not know.
+    known = {str(e.get("id")) for e in idx}
+    try:
+        names = os.listdir(rd)
+    except OSError:
+        names = []
+    for fn in names:
+        low = fn.lower()
+        if not low.endswith(".html") or fn.startswith(".") or "_conflict-" in low or "conflicted copy" in low:
+            continue
+        rid = fn[:-5]
+        if rid in known or not RENDER_ID_RE.match(rid):
+            continue
+        try:
+            st = os.stat(os.path.join(rd, fn))
+        except OSError:
+            continue
+        idx.append({"id": rid, "title": rid, "description": "", "bytes": st.st_size,
+                    "created": datetime.datetime.fromtimestamp(st.st_mtime).astimezone().isoformat(timespec="seconds")})
+        known.add(rid)
     idx.sort(key=lambda e: e.get("created", ""), reverse=True)
     for e in idx:
         e["url"] = "/renders/%s.html" % e["id"]

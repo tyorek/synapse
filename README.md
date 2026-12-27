@@ -103,6 +103,19 @@ For a cloud API, set `"provider": "xai"` (or `openai`, `anthropic`, `openrouter`
 
 Existing installs that use an `endpoints` list (server roots with failover and `/health` checks) keep working unchanged as long as `provider` is not set. Choosing a provider in the settings switches that install to the single-provider setup.
 
+## Syncing chats and renders between computers
+
+Each user's `config.json` can point the chats and renders folders at a synced folder, so the same conversations and rendered pages show up on every computer that syncs it:
+
+```json
+{
+  "chats_dir": "~/Nextcloud/Documents/Synapse Data/chats",
+  "renders_dir": "~/Nextcloud/Documents/Synapse Data/renders"
+}
+```
+
+`~` and environment variables are expanded, and the folders are created if they do not exist. If a key is not set, `SYNAPSE_CHATS_DIR` / `SYNAPSE_RENDERS_DIR` are checked, then the defaults (`chats` and `renders` in the data folder) are used. `config.json` is per user (`%LOCALAPPDATA%\LocalQwenAgent\config.json` on Windows, `~/.local/state/local-qwen-agent/config.json` on Linux), so on a shared computer each account keeps its own folders unless that account sets its own paths. Chat files are written atomically through a hidden temporary file, and hidden, temporary and sync-conflict files are ignored. Synapse checks the chats folder for new, changed or deleted files when the chat list or a chat is opened and before a new message is added to a chat, so changes synced from another computer appear without restarting; a chat that is running a turn or waiting for approval is not reloaded, and an unreadable or half-synced file is skipped. Rendered pages found in the renders folder are listed even if they are missing from `index.json`.
+
 ## Disclaimer
 
 This repository is shared **as is**, for reference and learning. It is a personal project, not a product, and it comes with no support.

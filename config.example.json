@@ -51,5 +51,10 @@
       }
     ],
     "model": "local-model"
+  },
+  "sync_folders_example": {
+    "_comment": "Optional, per user: store chats and rendered pages in a folder synced between your computers (for example a Nextcloud, Syncthing or OneDrive folder). Set chats_dir and/or renders_dir in this account's own config.json; ~ and environment variables are expanded and the folders are created if missing. Leave them out to keep the defaults (<data folder>/chats and <data folder>/renders). Because config.json is per user, other accounts on a shared computer are not affected. The environment variables SYNAPSE_CHATS_DIR and SYNAPSE_RENDERS_DIR are used when the keys are not set. Synapse writes chat files atomically and re-reads the chats folder when the chat list or a chat is opened and before a new message is added, so conversations saved on another computer appear without a restart.",
+    "chats_dir": "~/Nextcloud/Documents/Synapse Data/chats",
+    "renders_dir": "~/Nextcloud/Documents/Synapse Data/renders"
   }
 }

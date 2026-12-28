@@ -2664,7 +2664,7 @@ function render(d){const items=d.display;let h="",acts=[],ai=0;
   flush();
   if(m.role==="render"){const u=String(m.url||"");if(/^\/renders\/[a-z0-9\-]+\.html$/.test(u)){h+='<div class="rcard"><div class="rh"><span class="rt">&#128444; '+esc(m.text)+'</span><button onclick="previewRender(\''+u+'\',this)" data-t="'+esc(m.text)+'">Preview</button><button onclick="openDrawer(\''+u+'\',this.dataset.t)" data-t="'+esc(m.text)+'">Open in side panel</button><a class="rbtn" href="'+u+'" target="_blank" rel="noopener">Open in browser tab</a>'+(m.description?'<span class="rd">'+esc(m.description)+'</span>':"")+'</div></div>'}continue}
   if(m.role==="user"){h+='<div class="row u"><div><div class="bub'+(m.queued?" queued":"")+'">'+esc(m.text).replace(/\n/g,"<br>")+'</div>'+(m.queued?'<span class="qtag">Received &middot; picked up at the next step</span>':"")+'</div></div>'}
-  else if(m.role==="assistant"||m.role==="assistant_partial"){h+='<div class="row"><div class="a'+(m.role==="assistant_partial"?" partial":"")+'">'+md(m.text)+(m.role==="assistant"&&window.speechSynthesis?'<div><button class="speakbtn" onclick="readAloud(this)">&#128266; Read aloud</button></div>':"")+'</div></div>'}
+  else if(m.role==="assistant"||m.role==="assistant_partial"){h+='<div class="row"><div class="a'+(m.role==="assistant_partial"?" partial":"")+'">'+md(m.text)+(m.role==="assistant"?'<div><button class="speakbtn" onclick="readAloud(this)">&#128266; Read aloud</button></div>':"")+'</div></div>'}
   else{h+='<div class="sysline'+(m.role==="error"?" err":"")+'">'+esc(m.text)+'</div>'}}
  flush();
  if(d.pending){const p=d.pending;h+='<div class="pending"><b>Approval needed</b>'+(p.elevation?' <span style="color:#ff8080">(asks for administrator/root elevation)</span>':'')+'<div>'+esc(p.action)+' &mdash; '+esc(p.reason)+'</div><pre>'+esc(p.summary)+'</pre>'+(p.model_reason?'<div>Reason given: '+esc(p.model_reason)+'</div>':"")+'<button class="ok" onclick="decide(true)">Approve</button><button class="no" onclick="decide(false)">Decline</button></div>'}
@@ -2730,9 +2730,72 @@ function rdFull(){E("rdrawer").classList.toggle("full")}
 const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
 let dict=null, dictTarget=null, dictBase="";
 function speechErr(msg){E("hint").textContent=msg;E("nstatus").textContent=msg}
-function stopDict(){if(dict){const d=dict;dict=null;try{d.stop()}catch(e){}}dictTarget=null;E("mic").classList.remove("rec");E("nmic").classList.remove("rec");E("nmic").innerHTML="&#127908; Start Dictation";E("interim").textContent="";E("ninterim").textContent=""}
+// ---- local speech (speech-venv on this computer) with browser fallback (2026-12-27)
+let SPEECH={loaded:false,stt:false,tts:false};
+let speechLoad=null;
+function loadSpeech(){if(speechLoad)return speechLoad;
+ speechLoad=fetch("/api/speech").then(r=>r.json()).then(j=>{SPEECH=Object.assign({stt:false,tts:false},j||{});SPEECH.loaded=true;applySpeechButtons();return SPEECH})
+  .catch(()=>{SPEECH={loaded:true,stt:false,tts:false};applySpeechButtons();return SPEECH});
+ return speechLoad}
+function browserVoices(){try{return window.speechSynthesis?(speechSynthesis.getVoices()||[]).length:0}catch(e){return 0}}
+function canDictate(){return !!(SPEECH.stt||SR)}
+function canReadAloud(){return !!(SPEECH.tts||browserVoices()>0)}
+function applySpeechButtons(){if(!SPEECH.loaded)return;const d=canDictate(),s=canReadAloud();
+ const mic=E("mic");if(mic)mic.style.display=d?"":"none";
+ const nm=E("nmic");if(nm)nm.style.display=d?"":"none";
+ document.querySelectorAll(".speakbtn").forEach(b=>{b.style.display=s?"":"none"})}
+if(window.speechSynthesis){try{speechSynthesis.addEventListener("voiceschanged",applySpeechButtons)}catch(e){}}
+let lrec=null,lchunks=[],lstream=null,ltarget=null,lbase="",lbusy=false;
+function localDictActive(){return !!(lrec&&lrec.state==="recording")}
+function setDictMsg(target,msg){if(target==="note"){E("ninterim").textContent=msg}else{E("interim").textContent=msg}}
+function markDict(target,on){if(target==="chat"){E("mic").classList.toggle("rec",on)}else{E("nmic").classList.toggle("rec",on);E("nmic").innerHTML=on?"&#9632; Stop Dictation":"&#127908; Start Dictation"}}
+async function startLocalDict(target){
+ if(lbusy)return;
+ if(localDictActive()){const same=ltarget===target;try{lrec.stop()}catch(e){}if(same)return;return}
+ if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia||!window.MediaRecorder){speechErr("Audio recording isn't supported in this browser.");return}
+ stopDict();
+ const box=target==="chat"?E("t"):E("ntext");
+ try{lstream=await navigator.mediaDevices.getUserMedia({audio:true})}catch(e){speechErr("Microphone access was blocked or no microphone was found.");return}
+ lbase=box.value;ltarget=target;lchunks=[];
+ const mime=MediaRecorder.isTypeSupported("audio/webm;codecs=opus")?"audio/webm;codecs=opus":(MediaRecorder.isTypeSupported("audio/webm")?"audio/webm":(MediaRecorder.isTypeSupported("audio/ogg;codecs=opus")?"audio/ogg;codecs=opus":""));
+ try{lrec=mime?new MediaRecorder(lstream,{mimeType:mime}):new MediaRecorder(lstream)}catch(e){lstream.getTracks().forEach(t=>t.stop());lstream=null;speechErr("Could not start recording: "+e.message);return}
+ const rec=lrec;
+ rec.ondataavailable=e=>{if(e.data&&e.data.size)lchunks.push(e.data)};
+ rec.onstop=async function(){
+  const tgt=ltarget,base=lbase;
+  markDict(tgt,false);if(lstream){lstream.getTracks().forEach(t=>t.stop());lstream=null}
+  const type=rec.mimeType||"audio/webm";const blob=new Blob(lchunks,{type:type});lrec=null;
+  if(!blob.size){setDictMsg(tgt,"");ltarget=null;return}
+  lbusy=true;setDictMsg(tgt,"Transcribing…");
+  try{const r=await fetch("/api/stt",{method:"POST",headers:{"Content-Type":type},body:blob});const j=await r.json().catch(()=>({}));
+   if(!r.ok||!j.ok){speechErr("Dictation failed: "+(j.error||("HTTP "+r.status)));setDictMsg(tgt,"")}
+   else{const txt=(j.text||"").trim();const b=tgt==="chat"?E("t"):E("ntext");
+    if(txt){b.value=joinText(base,txt);if(tgt==="chat"){grow()}b.focus();setDictMsg(tgt,"")}
+    else{setDictMsg(tgt,"No speech was recognized.")}}}
+  catch(e){speechErr("Dictation failed: "+e.message);setDictMsg(tgt,"")}
+  lbusy=false;ltarget=null};
+ rec.start();markDict(target,true);setDictMsg(target,"Recording… click again to stop")}
+let speakAudio=null,speakUrl=null,speakSeq=0;
+function stopSpeaking(){speakSeq++;
+ if(speakAudio){try{speakAudio.pause()}catch(e){}speakAudio=null}
+ if(speakUrl){try{URL.revokeObjectURL(speakUrl)}catch(e){}speakUrl=null}
+ if(window.speechSynthesis){try{speechSynthesis.cancel()}catch(e){}}
+ if(speakingBtn){speakingBtn.classList.remove("on");speakingBtn.innerHTML="&#128266; Read aloud";speakingBtn=null}}
+async function readAloudLocal(btn,text){
+ const seq=++speakSeq;speakingBtn=btn;btn.classList.add("on");btn.innerHTML="&#9632; Stop reading";
+ try{const r=await fetch("/api/tts",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text:text})});
+  if(!r.ok){let j={};try{j=await r.json()}catch(e){}throw new Error(j.error||("HTTP "+r.status))}
+  const blob=await r.blob();if(seq!==speakSeq||speakingBtn!==btn)return;
+  speakUrl=URL.createObjectURL(blob);speakAudio=new Audio(speakUrl);
+  speakAudio.onended=function(){if(seq===speakSeq)stopSpeaking()};
+  speakAudio.onerror=function(){if(seq===speakSeq){speechErr("Read aloud failed: could not play the audio.");stopSpeaking()}};
+  await speakAudio.play()}
+ catch(e){if(seq===speakSeq){speechErr("Read aloud failed: "+e.message);stopSpeaking()}}}
+function stopDict(){if(localDictActive()){try{lrec.stop()}catch(e){}}if(dict){const d=dict;dict=null;try{d.stop()}catch(e){}}dictTarget=null;E("mic").classList.remove("rec");E("nmic").classList.remove("rec");E("nmic").innerHTML="&#127908; Start Dictation";E("interim").textContent="";E("ninterim").textContent=""}
 function joinText(a,b){if(!b)return a;if(!a)return b;return a+(/\s$/.test(a)||/^[\s.,!?;:]/.test(b)?"":" ")+b}
-function startDict(target){
+async function startDict(target){
+ await loadSpeech();
+ if(SPEECH.stt){return startLocalDict(target)}
  if(!SR){speechErr("Speech recognition isn't available in this browser. Open Synapse in Microsoft Edge or Chrome.");return}
  if(dict&&dictTarget===target){stopDict();return}
  stopDict();
@@ -2793,14 +2856,18 @@ async function openNote(n){const d=await api("/api/notes?name="+encodeURICompone
  E("ntext").value=(d.content||"").replace(/^# .*\n\n/,"");E("ntitle").value=n.replace(/^\d{4}-\d{2}-\d{2} \d{4} /,"").replace(/\.(md|txt|docx)$/,"");E("nstatus").textContent="Opened "+n}
 async function copySaved(n){const d=await api("/api/notes?name="+encodeURIComponent(n));if(d.error)return;try{await navigator.clipboard.writeText(d.content||"")}catch(e){}E("nstatus").textContent="Copied "+n}
 let speakingBtn=null;
-function readAloud(btn){const ss=window.speechSynthesis;if(!ss)return;
- if(speakingBtn===btn){ss.cancel();btn.classList.remove("on");btn.innerHTML="&#128266; Read aloud";speakingBtn=null;return}
- ss.cancel();if(speakingBtn){speakingBtn.classList.remove("on");speakingBtn.innerHTML="&#128266; Read aloud"}
+async function readAloud(btn){await loadSpeech();
+ if(speakingBtn===btn){stopSpeaking();return}
+ stopSpeaking();
  const box=btn.closest(".a").cloneNode(true);box.querySelectorAll(".speakbtn").forEach(x=>x.remove());
- const u=new SpeechSynthesisUtterance(box.innerText.trim());u.lang="en-US";
+ const text=box.innerText.trim();if(!text)return;
+ if(SPEECH.tts){return readAloudLocal(btn,text)}
+ const ss=window.speechSynthesis;if(!ss||browserVoices()<=0){speechErr("Read aloud isn't available: local speech isn't installed and this browser has no voices.");return}
+ const u=new SpeechSynthesisUtterance(text);u.lang="en-US";
  u.onend=u.onerror=function(){btn.classList.remove("on");btn.innerHTML="&#128266; Read aloud";if(speakingBtn===btn)speakingBtn=null};
  speakingBtn=btn;btn.classList.add("on");btn.innerHTML="&#9632; Stop reading";ss.speak(u)}
 document.addEventListener("keydown",function(e){if(e.key==="Escape"){closeRender()}});
+loadSpeech();setInterval(applySpeechButtons,2000);
 refreshList();refresh();setInterval(refresh,1000);setInterval(refreshList,5000);
 
 // ---- Model / API settings (2026-12-27)
@@ -2821,6 +2888,114 @@ document.addEventListener("keydown",function(e){if(e.key==="Escape"&&E("smodal")
 
 if synapse_extras:
     synapse_extras.init(sys.modules[__name__])
+
+
+
+# ---------------- local CPU speech: dictation + read aloud (2026-12-27) ----------------
+# Uses speech-venv/ + speech_worker.py + speech-models/ next to this file when installed.
+# Without them /api/speech reports stt/tts false and the UI falls back to browser speech.
+SPEECH_DIR = os.path.dirname(os.path.abspath(__file__))
+SPEECH_IDLE_SEC = 300
+_SPEECH = {"proc": None, "lock": threading.Lock(), "caps": None, "seq": 0}
+
+
+def _speech_python():
+    cands = [os.path.join(SPEECH_DIR, "speech-venv", "Scripts", "python.exe")] if os.name == "nt" else \
+        [os.path.join(SPEECH_DIR, "speech-venv", "bin", "python")]
+    for p in cands:
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def speech_installed():
+    return bool(_speech_python()) and os.path.isfile(os.path.join(SPEECH_DIR, "speech_worker.py"))
+
+
+def _speech_proc():
+    p = _SPEECH["proc"]
+    if p is not None and p.poll() is None:
+        return p
+    env = dict(os.environ)
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    env["SPEECH_IDLE_SEC"] = str(SPEECH_IDLE_SEC)
+    env.setdefault("HF_HUB_OFFLINE", "1")
+    kw = {}
+    if os.name == "nt":
+        kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    p = subprocess.Popen([_speech_python(), os.path.join(SPEECH_DIR, "speech_worker.py")],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                         cwd=SPEECH_DIR, env=env, text=True, encoding="utf-8", bufsize=1, **kw)
+    _SPEECH["proc"] = p
+    return p
+
+
+def speech_call(req):
+    """Send one request to the speech worker (serialized); restart it once if it died."""
+    if not speech_installed():
+        return {"ok": False, "error": "local speech is not installed"}
+    with _SPEECH["lock"]:
+        for attempt in (1, 2):
+            try:
+                p = _speech_proc()
+                _SPEECH["seq"] += 1
+                req = dict(req, id=_SPEECH["seq"])
+                p.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
+                p.stdin.flush()
+                line = p.stdout.readline()
+                if not line:
+                    raise IOError("speech worker exited")
+                return json.loads(line)
+            except Exception as e:
+                p = _SPEECH["proc"]
+                _SPEECH["proc"] = None
+                try:
+                    if p is not None and p.poll() is None:
+                        p.kill()
+                except Exception:
+                    pass
+                if attempt == 2:
+                    return {"ok": False, "error": "speech worker failed: %s" % e}
+    return {"ok": False, "error": "speech worker failed"}
+
+
+def speech_caps():
+    if not speech_installed():
+        return {"stt": False, "tts": False, "engine": "none", "reason": "speech-venv not installed"}
+    c = _SPEECH["caps"]
+    if c is None:
+        r = speech_call({"op": "caps"})
+        c = {"stt": bool(r.get("stt")), "tts": bool(r.get("tts")), "engine": "local-cpu", "device": "cpu",
+             "compute_type": "int8", "idle_unload_sec": SPEECH_IDLE_SEC}
+        if not r.get("ok"):
+            c["reason"] = r.get("error") or "speech worker error"
+        if r.get("ok"):
+            _SPEECH["caps"] = c
+    c = dict(c)
+    p = _SPEECH["proc"]
+    c["worker_running"] = bool(p is not None and p.poll() is None)
+    return c
+
+
+def strip_markdown_for_speech(text):
+    t = str(text or "")
+    t = re.sub(r"```.*?```", " ", t, flags=re.S)
+    t = re.sub(r"```", " ", t)
+    t = re.sub(r"`([^`]*)`", r"\1", t)
+    t = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", t)
+    t = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", t)
+    t = re.sub(r"<[^>\n]{1,200}>", " ", t)
+    t = re.sub(r"^\s{0,3}#{1,6}\s+", "", t, flags=re.M)
+    t = re.sub(r"^\s*>\s?", "", t, flags=re.M)
+    t = re.sub(r"^\s*([-*_])(\s*\1){2,}\s*$", " ", t, flags=re.M)
+    t = re.sub(r"^(\s*)[-*+]\s+", r"\1", t, flags=re.M)
+    t = re.sub(r"\*\*|__|~~", "", t)
+    t = re.sub(r"(?<!\w)[*_](?=\S)|(?<=\S)[*_](?!\w)", "", t)
+    t = re.sub(r"^\s*\|?[-:| ]+\|[-:| ]*$", " ", t, flags=re.M)
+    t = t.replace("|", ", ")
+    t = re.sub(r"[ \t]+", " ", t)
+    t = re.sub(r"\n{2,}", "\n", t)
+    return t.strip()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2863,6 +3038,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(404, {"error": "no icon"})
         if u.path == "/api/health":
             return self._send(200, {"ok": True, "pid": os.getpid(), "version": VERSION})
+        if u.path == "/api/speech":
+            return self._send(200, speech_caps())
         if synapse_extras and u.path.startswith("/renders/"):
             fp = synapse_extras.render_file(urllib.parse.unquote(u.path[len("/renders/"):]))
             if not fp:
@@ -2912,6 +3089,41 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(403, {"error": "local only"})
         n = int(self.headers.get("Content-Length") or 0)
         path = self.path.split("?")[0]
+        if path == "/api/stt":
+            if n <= 0 or n > 50 * 1024 * 1024:
+                if n > 0:
+                    self.rfile.read(min(n, 50 * 1024 * 1024))
+                return self._send(400, {"ok": False, "error": "audio missing or too large"})
+            raw = self.rfile.read(n)
+            if not speech_caps().get("stt"):
+                return self._send(503, {"ok": False, "error": "local speech-to-text is not installed"})
+            res = speech_call({"op": "stt", "audio": base64.b64encode(raw).decode("ascii")})
+            if not res.get("ok"):
+                return self._send(500, {"ok": False, "error": res.get("error") or "transcription failed"})
+            return self._send(200, {"ok": True, "text": res.get("text") or "", "duration": res.get("duration")})
+        if path == "/api/tts":
+            try:
+                tbody = json.loads(self.rfile.read(n).decode("utf-8") or "{}") if 0 < n <= 1024 * 1024 else {}
+            except ValueError:
+                tbody = {}
+            text = strip_markdown_for_speech(tbody.get("text") if isinstance(tbody, dict) else "")
+            if not text:
+                return self._send(400, {"ok": False, "error": "empty text"})
+            if len(text) > 20000:
+                text = text[:20000]
+            if not speech_caps().get("tts"):
+                return self._send(503, {"ok": False, "error": "local text-to-speech is not installed"})
+            res = speech_call({"op": "tts", "text": text})
+            if not res.get("ok"):
+                return self._send(500, {"ok": False, "error": res.get("error") or "speech synthesis failed"})
+            wav = base64.b64decode(res.get("wav") or "")
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Content-Length", str(len(wav)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(wav)
+            return
         if synapse_extras and path == "/api/notes/audio":
             if n <= 0 or n > 200 * 1024 * 1024:
                 return self._send(400, {"error": "empty or too large audio"})

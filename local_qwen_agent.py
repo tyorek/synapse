@@ -27,6 +27,7 @@ import stat as statmod
 import string
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -564,7 +565,7 @@ def tool_specs():
             "parameters": {"type": "object", "properties": {}}}},
         {"type": "function", "function": {"name": "run_command",
             "description": "Run a %s command on this computer (working folder is the home folder). Read-only commands run immediately. Any command that changes, deletes, installs, or is not clearly read-only %s" % (shellname, "runs directly because run-on-its-own mode is on; the user can stop you with the Stop button." if auto_approve_on() else "is shown to the user for approval and only runs if approved."),
-            "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "reason": {"type": "string", "description": "Short reason, shown to the user if approval is needed."}}, "required": ["command"]}}},
+            "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "reason": {"type": "string", "description": "Short reason, shown to the user if approval is needed."}, "elevated": {"type": "boolean", "description": "Windows only: run the command elevated as Administrator via a UAC prompt. Use only when a command needs admin privileges (e.g. HKLM registry writes, pagefile, system services, scheduled tasks under SYSTEM)."}}, "required": ["command"]}}},
         {"type": "function", "function": {"name": "write_file", "description": "Create or overwrite a text file on this computer. " + ("Runs directly because run-on-its-own mode is on; an overwritten file is backed up first." if auto_approve_on() else "Always needs the user's approval first."),
             "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}, "reason": {"type": "string"}}, "required": ["path", "content"]}}},
     ] + mcp_tool_specs() + (synapse_extras.tool_specs() if synapse_extras else [])
@@ -663,7 +664,7 @@ def mcp_tool_specs():
             mcp_stop()
             return []
         out = []
-        for t in MCP["tools"]:
+        for t in sorted(MCP["tools"], key=lambda t: str(t.get("name", ""))):
             out.append({"type": "function", "function": {"name": t["name"], "description": t.get("description", ""),
                                                         "parameters": t.get("inputSchema") or {"type": "object", "properties": {}}}})
         return out
@@ -959,6 +960,139 @@ def run_shell(cmd, timeout):
         return -1, "Error starting command: %s" % e
 
 
+# ---------------------------------------------------------------- Windows on-demand UAC elevation (2026-12-28)
+def wants_elevation(args):
+    v = (args or {}).get("elevated", False)
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return v != 0
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
+def _elev_python():
+    """Console python next to the running interpreter (pythonw has no std handles to redirect reliably)."""
+    exe = sys.executable or "python.exe"
+    d, b = os.path.split(exe)
+    if b.lower() == "pythonw.exe":
+        cand = os.path.join(d, "python.exe")
+        if os.path.exists(cand):
+            return cand
+    return exe
+
+
+def _ps_squote(s):
+    return "'" + str(s).replace("'", "''") + "'"
+
+
+def build_elevated_wrapper(cmd, cwd, out_path, rc_path):
+    """Python script run elevated: runs cmd through cmd.exe /d /s /c "..." with the same
+    subprocess call run_shell uses (cwd, merged stdout+stderr), writes the raw output bytes and the exit code."""
+    return "\n".join([
+        "import subprocess",
+        "cmd = " + repr(cmd),
+        "cwd = " + repr(cwd),
+        "out_path = " + repr(out_path),
+        "rc_path = " + repr(rc_path),
+        "rc = -1",
+        "out = b''",
+        "try:",
+        "    p = subprocess.run('cmd.exe /d /s /c \"' + cmd + '\"', stdin=subprocess.DEVNULL,",
+        "                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, cwd=cwd,",
+        "                       creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))",
+        "    rc, out = p.returncode, p.stdout or b''",
+        "except Exception as e:",
+        "    out = ('Elevated command failed to start: %s' % e).encode('utf-8', 'replace')",
+        "try:",
+        "    with open(out_path, 'wb') as f:",
+        "        f.write(out)",
+        "finally:",
+        "    with open(rc_path, 'w') as f:",
+        "        f.write(str(rc))",
+        "",
+    ])
+
+
+def _decode_win(raw):
+    out = raw.decode("utf-8", errors="replace")
+    if "\ufffd" in out:
+        out = raw.decode("cp437", errors="replace")
+    return out
+
+
+def run_shell_elevated(cmd, timeout):
+    """Run cmd elevated via a UAC prompt (Start-Process -Verb RunAs). Returns (rc, output)."""
+    tmp = tempfile.gettempdir()
+    tag = "synapse_elev_" + secrets.token_hex(6)
+    wrapper = os.path.join(tmp, tag + ".py")
+    out_path = os.path.join(tmp, tag + ".out")
+    rc_path = os.path.join(tmp, tag + ".rc")
+    try:
+        with open(wrapper, "w", encoding="utf-8") as f:
+            f.write(build_elevated_wrapper(cmd, HOME, out_path, rc_path))
+        ps = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                          r"System32\WindowsPowerShell\v1.0\powershell.exe")
+        launcher = (
+            "$ErrorActionPreference = 'Stop'\n"
+            "try {\n"
+            "  $p = Start-Process -FilePath " + _ps_squote(_elev_python()) + " -ArgumentList " +
+            _ps_squote('"' + wrapper + '"') + " -Verb RunAs -Wait -WindowStyle Hidden -PassThru\n"
+            "  if ($p) { exit $p.ExitCode } else { exit 0 }\n"
+            "} catch {\n"
+            "  $e = $_.Exception\n"
+            "  while ($e.InnerException) { $e = $e.InnerException }\n"
+            "  $code = 0\n"
+            "  try { $code = [int]$e.NativeErrorCode } catch {}\n"
+            "  [Console]::Out.WriteLine('ELEVATE_ERROR ' + $code + ' ' + $_.Exception.Message)\n"
+            "  if ($code -eq 1223 -or $_.Exception.Message -match 'cancel+ed by the user') { exit 1223 }\n"
+            "  exit 1\n"
+            "}\n"
+        )
+        enc = base64.b64encode(launcher.encode("utf-16le")).decode("ascii")
+        argv = [ps, "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-EncodedCommand", enc]
+        kw = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+        cancel = getattr(TURN_CANCEL, "c", None)
+        try:
+            if cancel is None:
+                p = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   timeout=timeout, **kw)
+            else:
+                p = stopctl.run_proc(cancel, argv, timeout=timeout, text=False, merge_stderr=True, **kw)
+        except stopctl.Cancelled:
+            return -1, "[stopped by the user]"
+        except subprocess.TimeoutExpired:
+            return -1, "[timed out after %d s waiting for the UAC prompt or the elevated command]" % timeout
+        except OSError as e:
+            return -1, "Error starting elevated command: %s" % e
+        lout = _decode_win(p.stdout or b"").strip()
+        if p.returncode == 1223 or "cancel" in lout.lower() and "by the user" in lout.lower():
+            return 1223, "UAC elevation was declined by the user (command did not run)."
+        if not os.path.exists(rc_path):
+            return (p.returncode or -1), "Elevated command did not run or produced no exit code. " + lout
+        with open(rc_path, "r", encoding="utf-8", errors="replace") as f:
+            try:
+                rc = int(f.read().strip().lstrip("\ufeff") or "-1")
+            except ValueError:
+                rc = -1
+        raw = b""
+        if os.path.exists(out_path):
+            with open(out_path, "rb") as f:
+                raw = f.read()
+        out = _decode_win(raw)
+        if "PRIVATE KEY-----" in out:
+            out = "[BLOCKED: output contains a private key]"
+        return rc, out
+    finally:
+        for fp in (wrapper, out_path, rc_path):
+            try:
+                os.remove(fp)
+            except OSError:
+                pass
+
+
+
 # ---------------------------------------------------------------- conversations
 LOCK = threading.RLock()
 CONVS = {}
@@ -1154,6 +1288,7 @@ def _parse_sse(lines, c, anthropic=False):
     calls = {}
     order = []
     usage, finish, rid, model = None, None, "", ""
+    timings_seen = [None]
     a_blocks = {}
     for raw in lines:
         if _stopped(c):
@@ -1186,6 +1321,8 @@ def _parse_sse(lines, c, anthropic=False):
         model = chunk.get("model") or model
         if isinstance(chunk.get("usage"), dict):
             usage = chunk["usage"]
+        if isinstance(chunk.get("timings"), dict):
+            timings_seen[0] = chunk["timings"]
         for ch in chunk.get("choices") or []:
             if not isinstance(ch, dict):
                 continue
@@ -1221,6 +1358,8 @@ def _parse_sse(lines, c, anthropic=False):
            "choices": [{"index": 0, "message": msg, "finish_reason": finish or ("tool_calls" if order else "stop")}]}
     if isinstance(usage, dict):
         out["usage"] = usage
+    if isinstance(timings_seen[0], dict):
+        out["timings"] = timings_seen[0]
     return out
 
 
@@ -1280,7 +1419,7 @@ def _read_response(r, c, anthropic=False):
     return json.loads(raw)
 
 
-def call_model(messages, tools, c=None, timeout=300):
+def call_model(messages, tools, c=None, timeout=300, cache_prompt=True, max_tokens=8192, stream=True):
     ep, err = pick_endpoint()
     if not ep:
         raise RuntimeError("Cannot reach the model server (%s)" % err)
@@ -1292,7 +1431,7 @@ def call_model(messages, tools, c=None, timeout=300):
             raise RuntimeError("No model selected for %s. Open Model / API settings and choose a model." % who)
     busy_since = None
     json_retries = 0
-    stream_mode = "usage"   # "usage" -> stream + stream_options; "plain" -> stream only; None -> no streaming
+    stream_mode = "usage" if stream else None   # "usage" -> stream + stream_options; "plain" -> stream only; None -> no streaming
     _set_stream(c, "")
     while True:
         if _stopped(c):
@@ -1303,7 +1442,8 @@ def call_model(messages, tools, c=None, timeout=300):
         else:
             url = ep["url"].rstrip("/") + "/v1/chat/completions"
             headers = {"Content-Type": "application/json"}
-            body = {"model": CFG["model"], "messages": req_messages, "temperature": 0.3, "max_tokens": 8192}
+            body = {"model": CFG["model"], "messages": req_messages, "temperature": 0.3, "max_tokens": max_tokens,
+                    "cache_prompt": bool(cache_prompt)}   # KV prefix cache; no id_slot so llama-server picks the best slot
             if tools:
                 body["tools"] = tools
                 body["tool_choice"] = "auto"
@@ -1332,13 +1472,7 @@ def call_model(messages, tools, c=None, timeout=300):
                     resp = synapse_providers.parse_response(conn, resp)
                 if not isinstance(resp, dict) or not resp.get("choices"):
                     raise RuntimeError("%s returned an unexpected response (no choices)." % who)
-                if c is not None:
-                    pt = (resp.get("usage") or {}).get("prompt_tokens")
-                    if isinstance(pt, int):
-                        with LOCK:
-                            c["ctx_used"] = pt
-                            c["ctx_len"] = len(c["messages"])
-                            c["ctx_start"] = context_slice(c)[0]
+                _note_usage(c, resp)
                 return resp, ep
         except _StreamToolJSON as e:
             _set_stream(c, "")
@@ -1405,8 +1539,11 @@ def system_prompt():
             ("Read-only tools and clearly read-only commands run immediately. Anything that changes, deletes, installs, or is not clearly read-only "
              "is held until the admin approves it in the chat; if he declines, accept that and do not retry it in another form. "
              "Never request administrator/root elevation unless he asked for it; elevation always needs his approval. "))
-        + 
-        "Secret locations (SSH keys, password stores, browser credential stores, vaults) are blocked; do not try to read them. "
+        + (("On Windows, Synapse normally runs non-elevated (BUILTIN\\Administrators is deny-only under UAC). "
+            "Whenever a command needs Administrator rights (for example HKLM registry edits, pagefile settings, system services, or schtasks /ru SYSTEM), "
+            "call run_command with elevated: true so Windows shows a UAC prompt for the user to approve, instead of failing with Access is denied or giving up. "
+            "Do not set elevated: true for commands that do not need Administrator rights. ") if IS_WIN else "")
+        + "Secret locations (SSH keys, password stores, browser credential stores, vaults) are blocked; do not try to read them. "
         + (("use_computer is a local MCP tool that lets you see and operate this desktop. Call it with an action. "
             "To see the screen use action screenshot (saves a PNG and returns its path plus the list of open windows with positions) "
             "or list_windows (window titles, app, position, size, which window is active, cursor position, screen size); cursor_position also exists. "
@@ -1422,9 +1559,9 @@ def system_prompt():
             + ("In run-on-its-own mode desktop actions run directly. " if auto_approve_on() else "Desktop actions that click, type, or move windows wait for the admin's approval. "))
            if mcp_enabled() else "") +
         "Use tools instead of guessing about this machine's files or state, and do not invent file contents or command output. "
-        "Keep answers direct and concise, plain technical prose, no lecturing. Today is %s."
-        ) % (socket.gethostname(), platform.system() + " " + platform.release(), shellname, HOME, datetime.date.today().isoformat())
-    ) + (synapse_extras.prompt_note(LAST_USER[0]) if synapse_extras else "")
+        "Keep answers direct and concise, plain technical prose, no lecturing. The current date is given in the latest user message."
+        ) % (socket.gethostname(), platform.system() + " " + platform.release(), shellname, HOME)
+    ) + (synapse_extras.prompt_note("") if synapse_extras else "")
 
 
 LAST_USER = [""]   # latest user message, so system_prompt can react to a /web prefix
@@ -1560,16 +1697,36 @@ def build_context(c):
                 m["tool_calls"] = fixed_tcs
         out.append(m)
     sysmsg = system_prompt()
-    try:   # /que 1005: compact RAG context for the current user message
-        last_user = next((m.get("content") for m in reversed(c.get("messages") or []) if m.get("role") == "user"), "")
+    # Prefix stability (2026-12-28): per-turn data (date, RAG hits, /web note) goes into the latest
+    # user message of this request copy, never into the system prompt, so the cached prefix stays intact.
+    dyn = ["[Turn context] Today is %s." % datetime.date.today().isoformat()]
+    try:
+        li = max((i for i, m in enumerate(out) if m.get("role") == "user"), default=None)
+        last_user = out[li].get("content") if li is not None else ""
         if isinstance(last_user, list):
             last_user = " ".join(str(x.get("text", "")) for x in last_user if isinstance(x, dict) and x.get("type") == "text")
-        LAST_USER[0] = last_user if isinstance(last_user, str) else ""
-        _rag = rag_context(c, last_user if isinstance(last_user, str) else "")
+        last_user = last_user if isinstance(last_user, str) else ""
+        LAST_USER[0] = last_user
+        if synapse_extras and re.match(r"\s*/web\b", last_user, re.I):
+            dyn.append("This message started with /web: it is an explicit request for an internet lookup. Use web_search and fetch_url before answering.")
+        try:
+            _rag = rag_context(c, last_user)
+        except Exception:
+            _rag = ""
         if _rag:
-            sysmsg += "\n\n" + _rag
-    except Exception:
-        pass
+            dyn.append(_rag)
+        block = "\n\n" + "\n".join(dyn)
+        if li is None:
+            out.append({"role": "user", "content": block.strip()})
+        else:
+            m = dict(out[li])
+            if isinstance(m.get("content"), list):
+                m["content"] = list(m["content"]) + [{"type": "text", "text": block}]
+            else:
+                m["content"] = (m.get("content") or "") + block
+            out[li] = m
+    except Exception as e:
+        log("turn context injection failed: %r" % e)
     return [{"role": "system", "content": sysmsg}] + out
 
 
@@ -1675,7 +1832,15 @@ def execute_tool(c, name, args):
             return t_system_info(args)
         if name == "run_command":
             cmd = args.get("command", "")
-            rc, out = run_shell(cmd, CFG["command_timeout_s"])
+            elevated = wants_elevation(args)
+            if elevated:
+                log("run_command (elevated%s): %s" % ("" if IS_WIN else ", ignored on this OS", cmd))
+            if elevated and IS_WIN:
+                rc, out = run_shell_elevated(cmd, CFG["command_timeout_s"])
+            else:
+                rc, out = run_shell(cmd, CFG["command_timeout_s"])
+                if elevated:
+                    out = "Note: elevated=true is Windows UAC only; this command ran without elevation.\n" + out
             return "exit code %s\n%s" % (rc, redact(out.strip()) or "(no output)")
         if name == "write_file":
             p = resolve(args.get("path"))
@@ -1820,7 +1985,7 @@ def command_families(name, args):
         b = _segment_binary(seg)
         if not b or b in _NOISE_CMDS:
             continue
-        f = name + "\n" + b
+        f = name + "\n" + b + ("\nelevated" if wants_elevation(args) else "")
         if f not in fams:
             fams.append(f)
     return fams or [name + "\n?"]
@@ -1846,7 +2011,7 @@ def command_family(name, args):
     if name == "run_command":
         cmd = str((args or {}).get("command") or "")
         first = next((ln.strip() for ln in cmd.splitlines() if ln.strip()), "")
-        return name + "\n" + first
+        return name + "\n" + first + ("\nelevated" if wants_elevation(args) else "")
     return tool_signature(name, args)
 
 
@@ -1957,7 +2122,7 @@ def process_calls(c, calls, start_index=0):
             cmd = args.get("command", "") if name == "run_command" else ""
             c["pending"] = {"action": name, "args": args, "summary": summarize_args(name, args), "reason": info,
                             "model_reason": str(args.get("reason", "") or ""), "tool_call_id": tc["id"], "calls": calls,
-                            "index": k, "created": now_iso(), "elevation": bool(cmd and ELEVATION_RE.search(cmd))}
+                            "index": k, "created": now_iso(), "elevation": bool((cmd and ELEVATION_RE.search(cmd)) or wants_elevation(args))}
             c["status"] = "waiting for approval"
             save_conv(c)
             return True
@@ -2073,7 +2238,140 @@ def flush_images(c):
     if len(parts) > 1:
         c["messages"].append({"role": "user", "content": parts, "_steer": True})
 
+# ---------------------------------------------------------------- prompt cache stats + rolling compaction (2026-12-28)
+COMPACT_MARK = "[Conversation summary — earlier turns compacted]"
+COMPACT_KEEP_TURNS = 7
+
+
+def _note_usage(c, resp):
+    usage = resp.get("usage") or {}
+    pt = usage.get("prompt_tokens")
+    tm = resp.get("timings") if isinstance(resp.get("timings"), dict) else {}
+    cached = tm.get("cache_n")
+    if not isinstance(cached, int):
+        cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") if isinstance(usage.get("prompt_tokens_details"), dict) else None
+    if isinstance(pt, int):
+        log("model call: prompt_tokens=%s cached=%s evaluated=%s" % (pt, cached, tm.get("prompt_n")))
+    if c is None:
+        return
+    with LOCK:
+        if isinstance(pt, int):
+            c["ctx_used"] = pt
+            c["ctx_len"] = len(c["messages"])
+            c["ctx_start"] = context_slice(c)[0]
+            c["last_prompt_tokens"] = pt
+        if isinstance(cached, int):
+            c["last_cached_tokens"] = cached
+
+
+def compact_threshold():
+    try:
+        return max(2000, int(CFG.get("compact_threshold_tokens") or 45000))
+    except (TypeError, ValueError):
+        return 45000
+
+
+def prompt_size(c):
+    """Last reported prompt_tokens when it matches the current message list, else chars // 4."""
+    used = c.get("last_prompt_tokens")
+    if isinstance(used, int) and c.get("ctx_len") == len(c["messages"]):
+        return used
+    n = 0
+    for m in c["messages"]:
+        content = m.get("content")
+        n += len(content) if isinstance(content, str) else len(json.dumps(content or ""))
+        for tc in m.get("tool_calls") or []:
+            n += len(json.dumps(tc.get("function", {})))
+    return n // 4 + est_tokens({"content": system_prompt()})
+
+
+def _turn_starts(msgs):
+    return [i for i, m in enumerate(msgs) if m.get("role") == "user"]
+
+
+def _render_for_summary(msgs):
+    parts = []
+    for m in msgs:
+        role = m.get("role")
+        content = m.get("content")
+        if isinstance(content, list):
+            content = " ".join(str(x.get("text", "")) for x in content if isinstance(x, dict) and x.get("type") == "text") + " [image]"
+        content = content if isinstance(content, str) else ""
+        if role == "assistant" and m.get("tool_calls"):
+            calls = "; ".join("%s(%s)" % ((tc.get("function") or {}).get("name", ""), str((tc.get("function") or {}).get("arguments", ""))[:600])
+                              for tc in m["tool_calls"])
+            content = (content + "\n" if content else "") + "TOOL CALLS: " + calls
+        if role == "tool":
+            role = "tool result"
+        parts.append("%s: %s" % (role, content[:6000]))
+    return "\n\n".join(parts)
+
+
+def compact_conv(c, force=False):
+    """Replace older turns in c["messages"] with a model-written handoff summary.
+    Keeps the newest COMPACT_KEEP_TURNS user turns verbatim and never splits an assistant
+    tool_calls message from its tool results (cuts only at user-message boundaries).
+    c["display"] (UI scrollback) is kept and gets a divider note. Caller must ensure the chat is idle
+    or is the thread running the turn. Returns a result dict."""
+    msgs = c["messages"]
+    starts = _turn_starts(msgs)
+    if len(starts) <= COMPACT_KEEP_TURNS:
+        return {"ok": False, "compacted": False, "reason": "nothing old enough to compact (%d user turns)" % len(starts)}
+    cut = starts[-COMPACT_KEEP_TURNS]
+    # never start the kept part in the middle of a tool exchange: cut is a user message, so fine
+    older, recent = msgs[:cut], msgs[cut:]
+    if not older:
+        return {"ok": False, "compacted": False, "reason": "nothing to compact"}
+    before = len(msgs)
+    transcript = _render_for_summary(older)
+    if len(transcript) > 240000:
+        transcript = transcript[:120000] + "\n\n[...middle omitted...]\n\n" + transcript[-120000:]
+    req = [
+        {"role": "system", "content": "You write concise handoff summaries of earlier conversation turns for an assistant that will continue the work. "
+                                      "Preserve decisions made, file paths, commands run and their outcomes, configuration values, and exact current state and open tasks. "
+                                      "Plain text, no preamble."},
+        {"role": "user", "content": "Summarize these earlier turns into a handoff block:\n\n" + transcript},
+    ]
+    try:
+        resp, _ = call_model(req, None, None, timeout=600, cache_prompt=False, max_tokens=1024)
+        summary = (resp["choices"][0]["message"].get("content") or "")
+        summary = re.sub(r"<think>.*?</think>", "", summary, flags=re.S).strip()
+    except Exception as e:
+        log("compaction summary failed for chat %s: %r" % (c.get("id"), e))
+        return {"ok": False, "compacted": False, "reason": "summary failed: %s" % e}
+    if not summary:
+        return {"ok": False, "compacted": False, "reason": "empty summary"}
+    with LOCK:
+        # messages may have grown while summarizing only if another thread appended; refuse in that case
+        if c["messages"] is not msgs and len(c["messages"]) != before:
+            return {"ok": False, "compacted": False, "reason": "chat changed during compaction"}
+        c["messages"] = [{"role": "user", "content": COMPACT_MARK + "\n" + summary}] + recent
+        c.pop("last_prompt_tokens", None)
+        c.pop("ctx_used", None)
+        disp(c, "note", "Earlier turns compacted into a summary for the model (%d messages -> %d). Scrollback above is unchanged." % (before, len(c["messages"])))
+        c["updated"] = now_iso()
+        save_conv(c)
+    log("compacted chat %s: %d -> %d messages (force=%s)" % (c.get("id"), before, len(c["messages"]), force))
+    return {"ok": True, "compacted": True, "before": before, "after": len(c["messages"]), "summary_chars": len(summary)}
+
+
+def maybe_compact(c):
+    try:
+        size = prompt_size(c)
+        if size < compact_threshold():
+            return
+        if len(_turn_starts(c["messages"])) <= COMPACT_KEEP_TURNS:
+            return
+        log("auto-compacting chat %s: prompt size %d >= %d" % (c.get("id"), size, compact_threshold()))
+        c["status"] = "compacting earlier turns"
+        compact_conv(c)
+    except Exception as e:
+        log("auto-compaction skipped: %r" % e)
+
+
 def agent_loop(c, steps_done=0, t0=None):
+    if steps_done == 0:
+        maybe_compact(c)
     TURN_CANCEL.c = c.get("cancel")
     t0 = t0 or time.time()
     tools = tool_specs()
@@ -2600,7 +2898,7 @@ details.acts summary:before{content:"\25B8";font-size:11px}details.acts[open] su
 .shint{font-size:12.5px;color:var(--muted)}
 </style></head><body>
 <div id="side"><div class="brand"><span class="dot"></span>Synapse</div><button id="newbtn" onclick="newChat()">+ New chat</button><div id="list"></div><div class="sidefoot" id="host"></div></div>
-<div id="main"><div id="hdr"><span id="title"></span><span class="hdrright"><span id="meter" title="Context used by this chat"><span class="ring"></span><span id="mtxt">Context</span></span><label title="On: commands and file writes run without asking. Off: Approve/Decline cards come back. Secret locations stay blocked either way."><input type="checkbox" id="auto" onchange="setAuto(this.checked)"> Run on its own</label><button id="notesbtn" onclick="toggleNotes()" title="Dictate, record audio notes, and open saved notes">&#127908; Dictate / Notes</button><button id="modelbtn" onclick="openModelSettings()" title="Choose a local LLM or cloud API provider, model and API key">Model / API</button><span id="model" onclick="openModelSettings()" title="Active provider and model"></span></span></div>
+<div id="main"><div id="hdr"><span id="title"></span><span class="hdrright"><span id="meter" title="Context used by this chat"><span class="ring"></span><span id="mtxt">Context</span></span><label title="On: commands and file writes run without asking. Off: Approve/Decline cards come back. Secret locations stay blocked either way."><input type="checkbox" id="auto" onchange="setAuto(this.checked)"> Run on its own</label><button id="compactbtn" onclick="compactChat()" title="Compact earlier turns of this chat into a summary for the model; the visible scrollback stays">Compact</button><button id="notesbtn" onclick="toggleNotes()" title="Dictate, record audio notes, and open saved notes">&#127908; Dictate / Notes</button><button id="modelbtn" onclick="openModelSettings()" title="Choose a local LLM or cloud API provider, model and API key">Model / API</button><span id="model" onclick="openModelSettings()" title="Active provider and model"></span></span></div>
 <div id="chat"><div class="wrap" id="wrap"></div></div>
 <div id="composer"><div id="attach"></div><div id="cbox"><textarea id="t" rows="1" placeholder="Message the local agent (paste or drop an image to attach it)"></textarea><button class="cbtn" id="mic" onclick="toggleChatMic()" title="Dictate into the message box (click again to stop)" aria-label="Dictate">&#127908;</button><button class="cbtn" id="clip" onclick="E('filepick').click()" title="Attach an image">&#128206;</button><input type="file" id="filepick" accept="image/*" multiple style="display:none" onchange="addFiles(this.files);this.value=''"><button class="cbtn" id="stop" onclick="stopTurn()" title="Stop the current task">&#9632;</button><button class="cbtn" id="send" onclick="send()" title="Send">&#8593;</button></div><div id="interim"></div><div id="hint"></div></div></div>
 <div id="rdrawer"><div class="rz" id="rrz"></div><div class="rbar"><b id="rtitle"></b><button class="nbtn" onclick="rdFull()">Full screen</button><a class="nbtn" id="rnew" href="#" target="_blank" rel="noopener">Open in browser tab</a><button class="nbtn" onclick="closeRender()">Close</button></div><iframe id="rframe" sandbox="allow-scripts allow-popups allow-forms" title="Rendered page"></iframe></div>
@@ -2712,6 +3010,7 @@ async function send(){const t=E("t").value.trim();if((!t&&!pendingImgs.length)||
  lastSig="";await refresh();await refreshList()}
 async function setAuto(on){await api("/api/settings",{auto_approve:on});await refreshList()}
 async function decide(ok){await api("/api/approve",{id:cur,approve:ok});lastSig="";await refresh()}
+async function compactChat(){if(!cur)return;E('hint').textContent='Compacting earlier turns...';const r=await api('/api/chats/'+encodeURIComponent(cur)+'/compact',{});E('hint').textContent=r.error?r.error:(r.compacted?('Compacted '+r.before+' messages to '+r.after+'.'):(r.reason||''));lastSig='';await refresh()}
 async function stopTurn(){if(cur){await api("/api/stop",{id:cur});lastSig="";await refresh()}}
 E("t").addEventListener("input",grow);
 E("t").addEventListener("keydown",function(e){if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();send()}});
@@ -3158,6 +3457,26 @@ class Handler(BaseHTTPRequestHandler):
             body = {}
         if path == "/api/settings/test":   # network check; kept outside LOCK so chats are not blocked
             return self._send(200, synapse_providers.test_from_body(CFG, body))
+        if path.startswith("/api/chats/") and path.endswith("/compact"):
+            cid = urllib.parse.unquote(path[len("/api/chats/"):-len("/compact")])
+            sync_chats_from_disk()
+            with LOCK:
+                cc = CONVS.get(cid)
+                if not cc:
+                    return self._send(404, {"error": "no such chat"})
+                if cc.get("busy") or cc.get("pending") or cc.get("compacting"):
+                    return self._send(409, {"error": "chat is busy; compact after the current turn"})
+                cc["compacting"] = True
+                cc["busy"] = True
+                cc["status"] = "compacting earlier turns"
+            try:
+                res = compact_conv(cc, force=True)
+            finally:
+                with LOCK:
+                    cc["compacting"] = False
+                    cc["busy"] = False
+                    cc["status"] = ""
+            return self._send(200 if res.get("ok") or not res.get("compacted") else 500, res)
         with LOCK:
             if synapse_extras and path == "/api/notes/save":
                 content = str(body.get("content") or "")

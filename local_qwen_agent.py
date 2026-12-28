@@ -1133,6 +1133,153 @@ def _model_name():
     return (conn["label"] if conn else "Qwen")
 
 
+# ---------------------------------------------------------------- streaming (multi-stream, 2026-12-27)
+def _stopped(c):
+    if c is None:
+        return False
+    cancel = c.get("cancel")
+    return bool(c.get("stop") or (cancel is not None and cancel.is_set()))
+
+
+def _set_stream(c, text):
+    if c is not None:
+        c["streaming_text"] = text
+
+
+def _parse_sse(lines, c, anthropic=False):
+    """Assemble an OpenAI chat-completions response from an SSE byte-line iterator.
+    Stitches delta.content and delta.tool_calls (index/id/name/arguments) and publishes the
+    partial assistant text on c["streaming_text"] so the UI can show it while the turn runs."""
+    content, reasoning = [], []
+    calls = {}
+    order = []
+    usage, finish, rid, model = None, None, "", ""
+    a_blocks = {}
+    for raw in lines:
+        if _stopped(c):
+            raise RuntimeError("stopped")
+        line = raw.decode("utf-8", "replace").strip() if isinstance(raw, bytes) else str(raw).strip()
+        if not line or line.startswith(":") or not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if payload == "[DONE]":
+            break
+        try:
+            chunk = json.loads(payload)
+        except ValueError:
+            continue
+        if not isinstance(chunk, dict):
+            continue
+        if anthropic:
+            chunk, usage = _anthropic_event(chunk, a_blocks, calls, order, content, usage)
+            if chunk is None:
+                if content:
+                    _set_stream(c, "".join(content))
+                continue
+        if chunk.get("error"):
+            err = chunk["error"]
+            msg = err.get("message") if isinstance(err, dict) else str(err)
+            if "Failed to parse tool call arguments as JSON" in str(msg):
+                raise _StreamToolJSON(str(msg))
+            raise RuntimeError("model stream error: %s" % str(msg)[:300])
+        rid = chunk.get("id") or rid
+        model = chunk.get("model") or model
+        if isinstance(chunk.get("usage"), dict):
+            usage = chunk["usage"]
+        for ch in chunk.get("choices") or []:
+            if not isinstance(ch, dict):
+                continue
+            delta = ch.get("delta") or {}
+            piece = delta.get("content")
+            if isinstance(piece, str) and piece:
+                content.append(piece)
+                _set_stream(c, "".join(content))
+            for tc in delta.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                idx = tc.get("index", len(order) if not order else order[-1])
+                if idx not in calls:
+                    calls[idx] = {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
+                    order.append(idx)
+                slot = calls[idx]
+                if tc.get("id") and not slot["id"]:
+                    slot["id"] = tc["id"]
+                fn = tc.get("function") or {}
+                if isinstance(fn.get("name"), str):
+                    slot["function"]["name"] += fn["name"]
+                if isinstance(fn.get("arguments"), str):
+                    slot["function"]["arguments"] += fn["arguments"]
+            if ch.get("finish_reason"):
+                finish = ch["finish_reason"]
+    msg = {"role": "assistant", "content": "".join(content) if content else None}
+    if order:
+        msg["tool_calls"] = [calls[i] for i in sorted(order, key=lambda x: (isinstance(x, str), x))]
+        for tc in msg["tool_calls"]:
+            if not tc["function"]["arguments"]:
+                tc["function"]["arguments"] = "{}"
+    out = {"id": rid, "object": "chat.completion", "model": model,
+           "choices": [{"index": 0, "message": msg, "finish_reason": finish or ("tool_calls" if order else "stop")}]}
+    if isinstance(usage, dict):
+        out["usage"] = usage
+    return out
+
+
+class _StreamToolJSON(Exception):
+    pass
+
+
+def _anthropic_event(ev, blocks, calls, order, content, usage):
+    """Fold one Anthropic Messages stream event. Returns (openai_like_chunk or None, usage)."""
+    t = ev.get("type")
+    if t == "error":
+        return {"error": ev.get("error") or ev}, usage
+    if t == "message_start":
+        u = (ev.get("message") or {}).get("usage") or {}
+        if isinstance(u.get("input_tokens"), int):
+            usage = {"prompt_tokens": u["input_tokens"], "completion_tokens": u.get("output_tokens", 0) or 0}
+        return None, usage
+    if t == "content_block_start":
+        b = ev.get("content_block") or {}
+        idx = ev.get("index", 0)
+        blocks[idx] = b.get("type")
+        if b.get("type") == "tool_use":
+            calls[idx] = {"id": b.get("id") or "", "type": "function", "function": {"name": b.get("name") or "", "arguments": ""}}
+            order.append(idx)
+        elif b.get("type") == "text" and b.get("text"):
+            content.append(b["text"])
+        return None, usage
+    if t == "content_block_delta":
+        d = ev.get("delta") or {}
+        idx = ev.get("index", 0)
+        if d.get("type") == "text_delta" and d.get("text"):
+            content.append(d["text"])
+        elif d.get("type") == "input_json_delta" and idx in calls:
+            calls[idx]["function"]["arguments"] += d.get("partial_json") or ""
+        return None, usage
+    if t == "message_delta":
+        u = ev.get("usage") or {}
+        if isinstance(u.get("output_tokens"), int) and isinstance(usage, dict):
+            usage["completion_tokens"] = u["output_tokens"]
+        stop = (ev.get("delta") or {}).get("stop_reason")
+        if stop:
+            return {"choices": [{"delta": {}, "finish_reason": "tool_calls" if stop == "tool_use" else "length" if stop == "max_tokens" else "stop"}]}, usage
+        return None, usage
+    if t == "message_stop":
+        return None, usage
+    return None, usage
+
+
+def _read_response(r, c, anthropic=False):
+    """Read a model response: SSE stream when the server streamed, plain JSON otherwise."""
+    ctype = (r.headers.get("Content-Type") or "").lower()
+    if "text/event-stream" in ctype:
+        return _parse_sse(r, c, anthropic)
+    raw = r.read().decode("utf-8", "replace")
+    if raw.lstrip().startswith(("data:", "event:")):
+        return _parse_sse(raw.splitlines(), c, anthropic)
+    return json.loads(raw)
+
+
 def call_model(messages, tools, c=None, timeout=300):
     ep, err = pick_endpoint()
     if not ep:
@@ -1145,8 +1292,11 @@ def call_model(messages, tools, c=None, timeout=300):
             raise RuntimeError("No model selected for %s. Open Model / API settings and choose a model." % who)
     busy_since = None
     json_retries = 0
+    stream_mode = "usage"   # "usage" -> stream + stream_options; "plain" -> stream only; None -> no streaming
+    _set_stream(c, "")
     while True:
-        if c is not None and c.get("stop"):
+        if _stopped(c):
+            _set_stream(c, "")
             raise RuntimeError("stopped")
         if conn:
             url, headers, body = synapse_providers.build_request(conn, req_messages, tools)
@@ -1157,13 +1307,28 @@ def call_model(messages, tools, c=None, timeout=300):
             if tools:
                 body["tools"] = tools
                 body["tool_choice"] = "auto"
+        anthropic = bool(conn and conn.get("kind") == "anthropic")
+        body.pop("stream", None)
+        body.pop("stream_options", None)
+        if stream_mode:
+            body["stream"] = True
+            if stream_mode == "usage" and not anthropic:
+                body["stream_options"] = {"include_usage": True}
         data = json.dumps(body).encode()
         req = urllib.request.Request(url, data=data, headers=headers)
         key = conn["api_key"] if conn else ""
+        cancel = c.get("cancel") if c is not None else None
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                resp = json.loads(r.read().decode("utf-8"))
-                if conn:
+                if cancel is not None:
+                    cancel.add_conn(r)
+                try:
+                    resp = _read_response(r, c, anthropic)
+                finally:
+                    if cancel is not None:
+                        cancel.drop_conn(r)
+                if conn and (not anthropic or "choices" not in resp):
+                    # streamed Anthropic replies are already assembled into OpenAI shape
                     resp = synapse_providers.parse_response(conn, resp)
                 if not isinstance(resp, dict) or not resp.get("choices"):
                     raise RuntimeError("%s returned an unexpected response (no choices)." % who)
@@ -1175,7 +1340,27 @@ def call_model(messages, tools, c=None, timeout=300):
                             c["ctx_len"] = len(c["messages"])
                             c["ctx_start"] = context_slice(c)[0]
                 return resp, ep
+        except _StreamToolJSON as e:
+            _set_stream(c, "")
+            if json_retries < 2:
+                json_retries += 1
+                log("tool-call JSON parse error in stream (retry %d): %s" % (json_retries, str(e)[:200]))
+                req_messages.append({"role": "user", "content": "Your previous tool call failed because its JSON arguments were truncated or malformed (likely too large for a single tool call). For large files, write smaller chunks or generate the file with a short script via run_command instead of passing a huge string in write_file."})
+                if c is not None:
+                    c["status"] = "Retrying after oversized tool call"
+                continue
+            raise RuntimeError("%s returned a tool-call JSON parse error: %s" % (who, str(e)[:300]))
         except urllib.error.HTTPError as e:
+            if e.code in (400, 404, 422, 501) and stream_mode:
+                probe = synapse_providers.scrub(e.read().decode("utf-8", "replace"), key)
+                if stream_mode == "usage" and "stream_options" in probe:
+                    stream_mode = "plain"
+                    continue
+                if "stream" in probe.lower():
+                    stream_mode = None
+                    log("%s rejected streaming; falling back to non-streaming requests" % who)
+                    continue
+                raise RuntimeError("%s returned HTTP %s: %s" % (who, e.code, probe[:300]))
             if e.code == 429:
                 busy_since = busy_since or time.time()
                 if time.time() - busy_since > 240:
@@ -1195,7 +1380,16 @@ def call_model(messages, tools, c=None, timeout=300):
             hint = " Check the API key in Model / API settings." if conn and e.code in (401, 403) else ""
             raise RuntimeError("%s returned HTTP %s: %s%s" % (who, e.code, err_body[:300], hint))
         except urllib.error.URLError as e:
+            _set_stream(c, "")
+            if _stopped(c):
+                raise RuntimeError("stopped")
             raise RuntimeError("Cannot reach %s (%s): %s" % (who, ep.get("name", ep["url"]), synapse_providers.scrub(str(e.reason), key)))
+        except (OSError, ValueError) as e:
+            # socket aborted by Stop, or a broken/garbled stream
+            _set_stream(c, "")
+            if _stopped(c):
+                raise RuntimeError("stopped")
+            raise RuntimeError("%s stream failed: %r" % (who, e))
 
 
 def system_prompt():
@@ -1380,6 +1574,8 @@ def build_context(c):
 
 
 def disp(c, role, text, **kw):
+    if role in ("assistant", "assistant_partial", "note", "error"):
+        c["streaming_text"] = ""
     d = {"role": role, "text": text, "time": now_iso()}
     d.update(kw)
     c["display"].append(d)
@@ -2492,10 +2688,18 @@ async function refresh(){if(!cur){const d=await api("/api/chats");let saved=null
   remember(cur)}
  const d=await api("/api/chat?id="+encodeURIComponent(cur));if(d.error){cur=null;return}
  busy=!!d.busy;E("stop").style.display=(d.busy&&!d.pending)?"flex":"none";setMeter(d.context);
- const sig=JSON.stringify([d.display,d.pending,d.busy,d.status]);if(sig===lastSig)return;lastSig=sig;
+ const sig=JSON.stringify([d.display,d.pending,d.busy,d.status]);if(sig===lastSig){paintLive(d);return}lastSig=sig;
  const ch=E("chat");const atBottom=ch.scrollHeight-ch.scrollTop-ch.clientHeight<80;
  document.querySelectorAll("details.acts").forEach(x=>{openActs[x.dataset.k]=x.open});
- E("wrap").innerHTML=render(d);if(atBottom)ch.scrollTop=ch.scrollHeight;}
+ E("wrap").innerHTML=render(d);paintLive(d);if(atBottom)ch.scrollTop=ch.scrollHeight;}
+function paintLive(d){const w=E("wrap");let el=document.getElementById("livestream");
+ const txt=(d.busy&&!d.pending&&d.streaming_text)?d.streaming_text:"";
+ if(!txt){if(el)el.remove();return}
+ if(!el){el=document.createElement("div");el.id="livestream";el.className="row";el.innerHTML='<div class="a live"></div>';
+  const st=w.querySelector(".status");if(st)w.insertBefore(el,st);else w.appendChild(el)}
+ const box=el.firstElementChild;if(box.dataset.raw===txt)return;box.dataset.raw=txt;box.innerHTML=md(txt);
+ const ch=E("chat");if(ch.scrollHeight-ch.scrollTop-ch.clientHeight<160)ch.scrollTop=ch.scrollHeight}
+let liveTick=false;setInterval(async function(){if(!busy||!cur||liveTick)return;liveTick=true;try{await refresh()}catch(e){}liveTick=false},350);
 function grow(){const t=E("t");t.style.height="auto";t.style.height=Math.min(t.scrollHeight,220)+"px"}
 let pendingImgs=[];
 function renderAttach(){E("attach").innerHTML=pendingImgs.map(function(im,i){return '<span class="att"><img src="'+im+'" alt="attachment"><a onclick="pendingImgs.splice('+i+',1);renderAttach()" title="Remove">&#10005;</a></span>'}).join("")+(pendingImgs.length?'<small>Image text is read with OCR and sent to the agent.</small>':"")}
@@ -2699,6 +2903,7 @@ class Handler(BaseHTTPRequestHandler):
                 p = c.get("pending")
                 return self._send(200, {"id": cid, "display": c["display"], "busy": c["busy"], "status": c["status"],
                                         "queued": len(c.get("steer") or []), "context": context_info(c),
+                                        "streaming_text": (c.get("streaming_text") or "") if c.get("busy") else "",
                                         "pending": {k: p.get(k) for k in ("action", "summary", "reason", "model_reason", "elevation")} if p else None})
         return self._send(404, {"error": "not found"})
 

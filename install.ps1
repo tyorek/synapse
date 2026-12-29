@@ -48,7 +48,7 @@ if (-not $Python) {
 Write-Host "Using Python: $Python"
 
 New-Item -ItemType Directory -Path $App -Force | Out-Null
-$files = @('local_qwen_agent.py', 'computer_mcp.py', 'synapse_extras.py', 'synapse_providers.py', 'stopctl.py', 'qwen_tunnel.py',
+$files = @('local_qwen_agent.py', 'computer_mcp.py', 'synapse_extras.py', 'synapse_providers.py', 'synapse_browser.py', 'stopctl.py', 'qwen_tunnel.py',
            'proc_owner.py', 'speech_worker.py', 'synapse-launch.ps1', 'synapse_tray.ps1', 'config.example.json', 'LICENSE', 'README.md')
 foreach ($f in $files) {
   $p = Join-Path $Src $f
@@ -58,6 +58,8 @@ foreach ($icon in 'synapse.ico', 'synapse.png') {
   $p = Join-Path $Src $icon
   if (Test-Path $p) { Copy-Item -Path $p -Destination $App -Force }
 }
+$ext = Join-Path $Src 'browser-extension'
+if (Test-Path $ext) { Copy-Item -Path $ext -Destination $App -Recurse -Force }
 
 if (-not $NoDeps) {
   Write-Host 'Installing Office packages (openpyxl, python-docx, python-pptx)...'

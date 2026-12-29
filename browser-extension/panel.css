@@ -1,0 +1,26 @@
+html, body { height: 100%; margin: 0; }
+body { display: flex; flex-direction: column; font: 13px system-ui, sans-serif; background: #1e1f24; color: #e6e6e6; }
+#bar { display: flex; gap: 6px; align-items: center; padding: 6px; border-bottom: 1px solid #33353d; }
+#spacer { flex: 1; }
+button { font: inherit; color: #e6e6e6; background: #2c2e36; border: 1px solid #444752; border-radius: 4px; padding: 3px 8px; cursor: pointer; }
+button:hover { background: #383b45; }
+#settings { padding: 8px; border-bottom: 1px solid #33353d; }
+#settings .row { display: flex; gap: 6px; margin-top: 4px; }
+#settings input { flex: 1; font: inherit; color: #e6e6e6; background: #141519; border: 1px solid #444752; border-radius: 4px; padding: 3px 6px; }
+.note { margin: 6px 0 0; color: #a0a3ad; }
+#status { padding: 6px 8px; background: #3a3320; color: #f1d48a; border-bottom: 1px solid #33353d; }
+#down { padding: 24px 16px; }
+#down h1 { font-size: 16px; margin: 0 0 8px; }
+#synapse { flex: 1; width: 100%; border: 0; background: #fff; }
+[hidden] { display: none !important; }
+
+#bridge { padding: 6px 8px; border-bottom: 1px solid #33353d; }
+#bridge .row { display: flex; gap: 8px; align-items: center; margin-top: 4px; }
+#bridge input[type=password] { flex: 1; font: inherit; color: #e6e6e6; background: #141519; border: 1px solid #444752; border-radius: 4px; padding: 3px 6px; }
+#bridge-state { margin-left: auto; color: #a0a3ad; }
+#bridge-state.driving { color: #ff8a80; font-weight: 600; }
+
+#bridge-pair-message { margin-top: 6px; padding: 5px 7px; border-radius: 4px; background: #2c2e36; white-space: normal; }
+#bridge-pair-message.success { background: #1e3d27; color: #b8efc5; }
+#bridge-pair-message.error { background: #492421; color: #ffc2ba; }
+#bridge input[type=password] { min-width: 0; }

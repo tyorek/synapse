@@ -43,6 +43,10 @@ try:
 except Exception as _e:  # keep Synapse running if extras fail to load
     synapse_extras = None
     _EXTRAS_ERR = _e
+try:
+    import synapse_browser  # browser control through the Synapse Side Panel extension (2026-12-29)
+except Exception as _e:
+    synapse_browser = None
 TURN_CANCEL = threading.local()   # .c = stopctl.Cancel of the turn running on this thread
 
 IS_WIN = os.name == "nt"
@@ -68,6 +72,7 @@ DEFAULTS = {
     "max_tool_output": 12000,
     "auto_approve": True,
     "context_limit": 262144,
+    "compact_threshold_tokens": 96000,
 }
 
 
@@ -140,6 +145,21 @@ def configured_data_dir(key, env_name, default):
 # Cross-platform sync (2026-12-27): point chats_dir / renders_dir at a synced folder (e.g. Nextcloud).
 CHAT_DIR = configured_data_dir("chats_dir", "SYNAPSE_CHATS_DIR", CHAT_DIR)
 RENDERS_DIR = configured_data_dir("renders_dir", "SYNAPSE_RENDERS_DIR", os.path.join(DATA_DIR, "renders"))
+_DEFAULT_ATTACH_DIR = (
+    os.path.join(os.path.dirname(CHAT_DIR), "attachments")
+    if os.path.abspath(CHAT_DIR) != os.path.abspath(os.path.join(DATA_DIR, "chats"))
+    else os.path.join(DATA_DIR, "attachments")
+)
+ATTACH_DIR = configured_data_dir("attachments_dir", "SYNAPSE_ATTACHMENTS_DIR", _DEFAULT_ATTACH_DIR)
+LEGACY_ATTACH_DIR = os.path.join(DATA_DIR, "attachments")
+_ATTACH_NAME_RE = re.compile(r"^attach-[0-9]{8}-[0-9]{6}-[0-9]+\.(?:png|jpe?g|webp|gif)$")
+COMPACT_DEFAULT = 96000
+COMPACT_MIN = 32000
+COMPACT_MAX = 160000
+COMPACT_STEP = 8000
+PINNED_UPLOADS_MAX = 4
+MAX_TOOL_SCREENSHOTS = 2
+STOPPED_MARKER = "[Task stopped by the admin. Previous task is cancelled — do not resume or continue it unless the admin explicitly asks to.]"
 
 
 def auto_approve_on():
@@ -185,6 +205,43 @@ def save_provider_settings(body):
     write_private(CONF_PATH, json.dumps(disk, indent=2) + "\n")
     for k in changed:
         CFG[k] = disk[k]
+    return None
+
+
+def set_compact_threshold(val):
+    try:
+        v = int(val)
+    except (TypeError, ValueError):
+        v = COMPACT_DEFAULT
+    v = max(COMPACT_MIN, min(COMPACT_MAX, v))
+    try:
+        with open(CONF_PATH, encoding="utf-8") as f:
+            cfg = json.load(f)
+        if not isinstance(cfg, dict):
+            cfg = {}
+    except (OSError, ValueError):
+        cfg = {k: CFG[k] for k in ("port", "endpoints", "model") if k in CFG}
+    cfg["compact_threshold_tokens"] = v
+    private_dir(DATA_DIR)
+    write_private(CONF_PATH, json.dumps(cfg, indent=2) + "\n")
+    CFG["compact_threshold_tokens"] = v
+    log("compact_threshold_tokens set to %d" % v)
+    return v
+
+
+def _resolve_attachment(name):
+    if not isinstance(name, str) or not _ATTACH_NAME_RE.match(name):
+        return None
+    for base in (ATTACH_DIR, LEGACY_ATTACH_DIR):
+        if not base:
+            continue
+        try:
+            root = os.path.realpath(base)
+            cand = os.path.realpath(os.path.join(root, name))
+            if (cand.startswith(root + os.sep) or cand == root) and os.path.isfile(cand):
+                return cand
+        except OSError:
+            continue
     return None
 
 
@@ -568,7 +625,7 @@ def tool_specs():
             "parameters": {"type": "object", "properties": {"command": {"type": "string"}, "reason": {"type": "string", "description": "Short reason, shown to the user if approval is needed."}, "elevated": {"type": "boolean", "description": "Windows only: run the command elevated as Administrator via a UAC prompt. Use only when a command needs admin privileges (e.g. HKLM registry writes, pagefile, system services, scheduled tasks under SYSTEM)."}}, "required": ["command"]}}},
         {"type": "function", "function": {"name": "write_file", "description": "Create or overwrite a text file on this computer. " + ("Runs directly because run-on-its-own mode is on; an overwritten file is backed up first." if auto_approve_on() else "Always needs the user's approval first."),
             "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}, "reason": {"type": "string"}}, "required": ["path", "content"]}}},
-    ] + mcp_tool_specs() + (synapse_extras.tool_specs() if synapse_extras else [])
+    ] + mcp_tool_specs() + (synapse_extras.tool_specs() if synapse_extras else []) + (synapse_browser.tool_specs() if synapse_browser else [])
 
 # ---------------------------------------------------------------- local MCP client (computer control)
 FROZEN = bool(getattr(sys, "frozen", False))
@@ -1119,6 +1176,8 @@ def save_conv(c):
         return
     private_dir(CHAT_DIR)
     data = {k: c[k] for k in ("id", "title", "created", "updated", "messages", "display")}
+    if c.get("uploads"):
+        data["uploads"] = c["uploads"]
     pend = c.get("pending")
     data["pending"] = {k: pend.get(k) for k in ("action", "summary", "reason", "created")} if pend else None
     final = os.path.join(CHAT_DIR, c["id"] + ".json")
@@ -1167,7 +1226,7 @@ def _chat_file_ok(fn):
 
 def _conv_from_disk(d, startup=False):
     c = {"id": d["id"], "title": d.get("title", "Chat"), "created": d.get("created", ""), "updated": d.get("updated", ""),
-         "messages": d.get("messages", []), "display": d.get("display", []), "pending": None, "busy": False, "status": "", "stop": False, "steer": []}
+         "messages": d.get("messages", []), "display": d.get("display", []), "uploads": list(d.get("uploads") or []), "pending": None, "busy": False, "status": "", "stop": False, "steer": []}
     if d.get("pending"):
         c["display"].append({"role": "note", "text": "The agent restarted before this was approved, so it was not run: %s" % d["pending"].get("summary", "")})
     fix_dangling(c, "Not run: the agent restarted or the turn was interrupted." if startup
@@ -1419,7 +1478,7 @@ def _read_response(r, c, anthropic=False):
     return json.loads(raw)
 
 
-def call_model(messages, tools, c=None, timeout=300, cache_prompt=True, max_tokens=8192, stream=True):
+def call_model(messages, tools, c=None, timeout=300, cache_prompt=True, max_tokens=8192, stream=True, track_usage=True):
     ep, err = pick_endpoint()
     if not ep:
         raise RuntimeError("Cannot reach the model server (%s)" % err)
@@ -1432,10 +1491,12 @@ def call_model(messages, tools, c=None, timeout=300, cache_prompt=True, max_toke
     busy_since = None
     json_retries = 0
     stream_mode = "usage" if stream else None   # "usage" -> stream + stream_options; "plain" -> stream only; None -> no streaming
-    _set_stream(c, "")
+    if track_usage:
+        _set_stream(c, "")
     while True:
         if _stopped(c):
-            _set_stream(c, "")
+            if track_usage:
+                _set_stream(c, "")
             raise RuntimeError("stopped")
         if conn:
             url, headers, body = synapse_providers.build_request(conn, req_messages, tools)
@@ -1463,7 +1524,7 @@ def call_model(messages, tools, c=None, timeout=300, cache_prompt=True, max_toke
                 if cancel is not None:
                     cancel.add_conn(r)
                 try:
-                    resp = _read_response(r, c, anthropic)
+                    resp = _read_response(r, c if track_usage else None, anthropic)
                 finally:
                     if cancel is not None:
                         cancel.drop_conn(r)
@@ -1472,7 +1533,8 @@ def call_model(messages, tools, c=None, timeout=300, cache_prompt=True, max_toke
                     resp = synapse_providers.parse_response(conn, resp)
                 if not isinstance(resp, dict) or not resp.get("choices"):
                     raise RuntimeError("%s returned an unexpected response (no choices)." % who)
-                _note_usage(c, resp)
+                if track_usage:
+                    _note_usage(c, resp)
                 return resp, ep
         except _StreamToolJSON as e:
             _set_stream(c, "")
@@ -1530,7 +1592,7 @@ def system_prompt():
     shellname = ("cmd.exe (Windows cmd syntax; for PowerShell write: powershell -NoProfile -Command \"...\")" if IS_WIN else "bash")
     return ((
         "You are the admin's local assistant running on his own computer %s (%s). You help with work on THIS computer only. "
-        "Tools: list_dir, read_file, search_files, file_info, system_info, run_command, write_file" + (", web_search, fetch_url, render_page, list_renders, office_read, office_write_excel, office_write_word, office_write_pptx, save_note, list_notes, github_status, github_guard_check, github_commit_push" if synapse_extras else "") + ((", " + ", ".join(sorted(mcp_tool_names()))) if mcp_enabled() else "") + ". " +
+        "Tools: list_dir, read_file, search_files, file_info, system_info, run_command, write_file" + (", web_search, fetch_url, render_page, list_renders, office_read, office_write_excel, office_write_word, office_write_pptx, save_note, list_notes, github_status, github_guard_check, github_commit_push" if synapse_extras else "") + ((", " + ", ".join(sorted(mcp_tool_names()))) if mcp_enabled() else "") + (", browser" if synapse_browser else "") + ". " +
         "Commands run in %s, starting in the home folder %s. "
         + (("Read-only tools and clearly read-only commands run immediately. Run-on-its-own mode is ON: commands that change, delete, or install, and file writes, "
              "also run directly without asking him, so do not ask for permission in chat; just do the work he asked for and then report what you ran and changed. "
@@ -1550,7 +1612,7 @@ def system_prompt():
             "After a screenshot or read_image, the image itself is shown to you in the next message, so look at it and describe what is visually there (windows, layout, colors, icons, game scene), using the OCR text as a supplement for small text. "
             "Use that OCR text to tell what is on screen: it reads words, labels, numbers, chat and menu text, but it does not describe pictures, icons, colors or layout, and stylized game fonts can be misread. "
             "For a clearer read of one window use screenshot with target='active' or a region [x,y,w,h]; to read a saved screenshot or any image file use action read_image with path. "
-            "Images the admin pastes or attaches in the chat are shown to you directly, with their OCR text included. "
+            "Images the admin pastes or attaches in the chat are shown to you directly (OCR is included only if vision is unavailable). "
             "To act: move (x,y), click / double_click / right_click / middle_click (optional x,y), drag (x,y to to_x,to_y), "
             "scroll (direction, amount, optional x,y), type (text), key (keys such as enter, ctrl+l, alt+tab, super), "
             "focus_window (window = title or app substring or id), wait (seconds). Coordinates are screen pixels from the top-left. "
@@ -1559,6 +1621,7 @@ def system_prompt():
             + ("In run-on-its-own mode desktop actions run directly. " if auto_approve_on() else "Desktop actions that click, type, or move windows wait for the admin's approval. "))
            if mcp_enabled() else "") +
         "Use tools instead of guessing about this machine's files or state, and do not invent file contents or command output. "
+        "Always address the admin's latest message first. If an earlier task was stopped or cancelled, never resume or continue it unless the admin explicitly asks to resume it. "
         "Keep answers direct and concise, plain technical prose, no lecturing. The current date is given in the latest user message."
         ) % (socket.gethostname(), platform.system() + " " + platform.release(), shellname, HOME)
     ) + (synapse_extras.prompt_note("") if synapse_extras else "")
@@ -1601,8 +1664,35 @@ def effective_limit():
     return min(lim, s) if s else lim
 
 
+def _record_uploads(c, images):
+    if not images:
+        return []
+    ups = c.setdefault("uploads", [])
+    seen = {u.get("name") for u in ups if isinstance(u, dict)}
+    names = []
+    for item in images:
+        if isinstance(item, dict) and item.get("name"):
+            names.append(item["name"])
+            if item["name"] not in seen:
+                ups.append({"name": item["name"], "path": item.get("path", ""), "url": item.get("url", "/attachments/" + item["name"])})
+                seen.add(item["name"])
+    return names
+
+
+def _disp_images(images):
+    out = []
+    for item in images or []:
+        if isinstance(item, dict) and item.get("url"):
+            out.append({"name": item.get("name", ""), "url": item["url"]})
+    return out
+
+
 def est_tokens(m):
-    n = len(m.get("content") or "") if isinstance(m.get("content"), str) else len(json.dumps(m.get("content") or ""))
+    c = m.get("content")
+    if isinstance(c, list):
+        n = sum(len(p.get("text", "")) if p.get("type") == "text" else 6000 for p in c if isinstance(p, dict))  # ~2000 tokens per image
+    else:
+        n = len(c or "")
     for tc in m.get("tool_calls") or []:
         n += len(json.dumps(tc.get("function", {})))
     return n // 3 + 8
@@ -1650,8 +1740,12 @@ def drain_steer(c):
         if isinstance(text, dict):
             imgs = text.get("images") or []
             text = text.get("text", "")
-        c["messages"].append({"role": "user", "content": user_content("Additional message from the admin while you were working (take it into account, adjust the current task if it asks for that):\n" + text, imgs),
-                              "_steer": True})
+        unames = _record_uploads(c, imgs)
+        um = {"role": "user", "content": user_content("Additional message from the admin while you were working (take it into account, adjust the current task if it asks for that):\n" + text, imgs),
+              "_steer": True}
+        if unames:
+            um["_upload_names"] = unames
+        c["messages"].append(um)
     for d in c["display"]:
         if d.get("queued"):
             d["queued"] = False
@@ -1676,8 +1770,8 @@ def build_context(c):
     start, _ = context_slice(c)
     out = []
     for m in c["messages"][start:]:
-        if "_steer" in m:
-            m = {k: v for k, v in m.items() if k != "_steer"}
+        if any(k.startswith("_") for k in m):
+            m = {k: v for k, v in m.items() if not k.startswith("_")}
         if m.get("tool_calls"):
             fixed_tcs = []
             changed = False
@@ -1776,15 +1870,20 @@ def user_content(text, paths):
         return text
     parts = [{"type": "text", "text": text}]
     for p in paths:
+        fp = p.get("path") if isinstance(p, dict) else p
+        if not fp:
+            continue
         try:
-            parts.append(image_part(p))
+            parts.append(image_part(fp))
         except Exception as e:
-            log("image attach failed for %s: %r" % (p, e))
+            log("image attach failed for %s: %r" % (fp, e))
     return parts if len(parts) > 1 else text
 
 
 def tool_image_paths(name, args, result):
     """Images a use_computer call produced or read, to show to the model."""
+    if synapse_browser and name == synapse_browser.TOOL:
+        return synapse_browser.image_paths(name, args, result)
     if name != "use_computer" or not isinstance(result, str):
         return []
     action = str(args.get("action") or "").lower()
@@ -1861,6 +1960,8 @@ def execute_tool(c, name, args):
             return mcp_call(name, args)
         if synapse_extras and name in synapse_extras.ALL_TOOLS:
             return synapse_extras.execute_tool(name, args)
+        if synapse_browser and name == synapse_browser.TOOL:
+            return synapse_browser.execute_tool(c, name, args)
     except Exception as e:
         return "Tool error: %s" % e
     return "Unknown tool: %s" % name
@@ -1904,6 +2005,8 @@ def check_tool(name, args):
         return None, "operates the desktop (%s)" % action
     if synapse_extras and name in synapse_extras.ALL_TOOLS:
         return synapse_extras.check_tool(name, args)
+    if synapse_browser and name == synapse_browser.TOOL:
+        return synapse_browser.check_tool(name, args)
     return False, "Unknown tool: %s" % name
 
 
@@ -2136,6 +2239,64 @@ def process_calls(c, calls, start_index=0):
     return False
 
 
+def _is_tool_screenshot_msg(m):
+    if m.get("_tool_screenshot"):
+        return True
+    if m.get("role") == "user" and m.get("_steer") and isinstance(m.get("content"), list):
+        for p in m["content"]:
+            if isinstance(p, dict) and p.get("type") == "text" and str(p.get("text", "")).startswith(("Image from the tool call", "Images from the tool call")):
+                return True
+    return False
+
+
+def _strip_image_parts(m, note):
+    c = m.get("content")
+    if not isinstance(c, list):
+        return False
+    if not any(isinstance(p, dict) and p.get("type") == "image_url" for p in c):
+        return False
+    texts = [str(p.get("text", "")) for p in c if isinstance(p, dict) and p.get("type") == "text"]
+    m["content"] = (" ".join(texts).strip() + " " + note).strip()
+    return True
+
+
+def _cap_tool_screenshots(c, keep=MAX_TOOL_SCREENSHOTS):
+    msgs = c.get("messages") or []
+    idxs = [i for i, m in enumerate(msgs) if _is_tool_screenshot_msg(m) and isinstance(m.get("content"), list)
+            and any(isinstance(p, dict) and p.get("type") == "image_url" for p in m["content"])]
+    if len(idxs) <= keep:
+        return 0
+    dropped = 0
+    for i in idxs[:-keep] if keep > 0 else idxs:
+        if _strip_image_parts(msgs[i], "[Earlier screenshot omitted to save context; reopen with read_image if needed.]"):
+            dropped += 1
+    return dropped
+
+
+def _strip_cancelled_turn_screenshots(c):
+    msgs = c.get("messages") or []
+    starts = _real_turn_starts(msgs)
+    lo = starts[-1] if starts else 0
+    for i in range(lo, len(msgs)):
+        if _is_tool_screenshot_msg(msgs[i]):
+            _strip_image_parts(msgs[i], "[Screenshot from cancelled task omitted.]")
+
+
+def _record_stop_in_history(c):
+    fix_dangling(c, "Not run: stopped by the user.")
+    _strip_cancelled_turn_screenshots(c)
+    c["steer"] = []
+    c.pop("resume", None)
+    c.pop("_pending_images", None)
+    c.pop("loop_stop", None)
+    msgs = c["messages"]
+    if not (msgs and msgs[-1].get("_stopped_marker")):
+        msgs.append({"role": "assistant", "content": STOPPED_MARKER, "_stopped_marker": True})
+    c.pop("last_prompt_tokens", None)
+    c.pop("ctx_used", None)
+    c.pop("ctx_len", None)
+
+
 def _after_turn(c):
     """Caller holds LOCK. Decide what runs after a turn ends. Returns (again, grok_prompt or None)."""
     nxt = c.pop("after_stop", None)
@@ -2164,17 +2325,23 @@ def _after_turn(c):
             imgs = first.get("images") if isinstance(first, dict) else None
             _begin(c, text, imgs)
             return False, None
-        _begin(c, nxt["prompt"], None)
+        _begin(c, nxt["prompt"], nxt.get("images"), display_text=nxt.get("display_text"))
         return False, None
     return None, None
 
 
-def _begin(c, text, images):
+def _begin(c, text, images, display_text=None):
     """Start a turn from inside the finishing thread (caller holds LOCK)."""
     fix_dangling(c, "Not run.")
-    c["messages"].append({"role": "user", "content": user_content(text, images or [])})
-    if not any(d.get("role") == "user" and d.get("text") == text for d in c["display"][-3:]):
-        disp(c, "user", text)
+    unames = _record_uploads(c, images or [])
+    um = {"role": "user", "content": user_content(text, images or [])}
+    if unames:
+        um["_upload_names"] = unames
+    c["messages"].append(um)
+    dtext = text if display_text is None else display_text
+    dimgs = _disp_images(images)
+    if not any(d.get("role") == "user" and d.get("text") == dtext and (d.get("images") or []) == dimgs for d in c["display"][-3:]):
+        disp(c, "user", dtext, **({"images": dimgs} if dimgs else {}))
     c["busy"] = True
     c["stop"] = False
     c["cancel"] = stopctl.Cancel()
@@ -2200,8 +2367,7 @@ def request_stop(c, st=None, source="stop"):
     st = st or {"switch": False, "next": False, "prompt": None}
     if c.get("pending"):
         c["pending"] = None
-        c.pop("resume", None)
-        fix_dangling(c, "Not run: stopped by the user.")
+        _record_stop_in_history(c)
     was = bool(c["busy"] or c.get("pending"))
     c["stop"] = True
     if st.get("next"):
@@ -2236,7 +2402,8 @@ def flush_images(c):
         except Exception as e:
             log("image encode failed for %s: %r" % (p, e))
     if len(parts) > 1:
-        c["messages"].append({"role": "user", "content": parts, "_steer": True})
+        c["messages"].append({"role": "user", "content": parts, "_steer": True, "_tool_screenshot": True, "_screenshot_paths": list(paths[:3])})
+        _cap_tool_screenshots(c, keep=MAX_TOOL_SCREENSHOTS)
 
 # ---------------------------------------------------------------- prompt cache stats + rolling compaction (2026-12-28)
 COMPACT_MARK = "[Conversation summary — earlier turns compacted]"
@@ -2266,27 +2433,79 @@ def _note_usage(c, resp):
 
 def compact_threshold():
     try:
-        return max(2000, int(CFG.get("compact_threshold_tokens") or 45000))
+        with open(CONF_PATH, encoding="utf-8") as f:
+            v = json.load(f).get("compact_threshold_tokens", CFG.get("compact_threshold_tokens", COMPACT_DEFAULT))
+    except (OSError, ValueError, AttributeError):
+        v = CFG.get("compact_threshold_tokens", COMPACT_DEFAULT)
+    try:
+        return max(COMPACT_MIN, min(COMPACT_MAX, int(v or COMPACT_DEFAULT)))
     except (TypeError, ValueError):
-        return 45000
+        return COMPACT_DEFAULT
 
 
 def prompt_size(c):
-    """Last reported prompt_tokens when it matches the current message list, else chars // 4."""
+    """Actual server prompt_tokens + est_tokens for new messages (images ~2000 tok, never base64 chars)."""
+    msgs = c.get("messages") or []
+    start, est = context_slice(c)
     used = c.get("last_prompt_tokens")
-    if isinstance(used, int) and c.get("ctx_len") == len(c["messages"]):
-        return used
-    n = 0
-    for m in c["messages"]:
-        content = m.get("content")
-        n += len(content) if isinstance(content, str) else len(json.dumps(content or ""))
-        for tc in m.get("tool_calls") or []:
-            n += len(json.dumps(tc.get("function", {})))
-    return n // 4 + est_tokens({"content": system_prompt()})
+    if not isinstance(used, int):
+        used = c.get("ctx_used")
+    ctx_len = c.get("ctx_len")
+    if isinstance(used, int) and isinstance(ctx_len, int) and ctx_len <= len(msgs) and c.get("ctx_start", 0) == start:
+        return int(used) + sum(est_tokens(m) for m in msgs[ctx_len:])
+    return int(est) + est_tokens({"content": system_prompt()}) + 1200
 
 
 def _turn_starts(msgs):
     return [i for i, m in enumerate(msgs) if m.get("role") == "user"]
+
+
+def _real_turn_starts(msgs):
+    out = []
+    for i, m in enumerate(msgs):
+        if m.get("role") != "user":
+            continue
+        if m.get("_steer") or m.get("_pinned_images"):
+            continue
+        c = m.get("content")
+        if isinstance(c, str) and c.startswith(COMPACT_MARK):
+            continue
+        out.append(i)
+    return out
+
+
+def _build_pinned_uploads_msg(c, recent):
+    ups = [u for u in (c.get("uploads") or []) if isinstance(u, dict) and u.get("name")]
+    if not ups or not vision_ok():
+        return None
+    in_recent = set()
+    for m in recent:
+        for nm in (m.get("_upload_names") or []):
+            in_recent.add(nm)
+    latest = ups[-PINNED_UPLOADS_MAX:]
+    older_ups = ups[:-PINNED_UPLOADS_MAX]
+    parts = []
+    pinned_names = []
+    for u in latest:
+        nm = u["name"]
+        if nm in in_recent:
+            continue
+        fp = _resolve_attachment(nm) or (u.get("path") if u.get("path") and os.path.isfile(u.get("path")) else None)
+        if not fp:
+            continue
+        try:
+            parts.append(image_part(fp))
+            pinned_names.append(nm)
+        except Exception as e:
+            log("pinned upload reattach failed for %s: %r" % (nm, e))
+    if not parts:
+        return None
+    note = "[Pinned recent user-uploaded images from earlier in this chat (oldest to newest): " + ", ".join(pinned_names) + ".]"
+    if older_ups:
+        older_paths = [(_resolve_attachment(u["name"]) or u.get("path") or u["name"]) for u in older_ups[-8:]]
+        note += " Older uploads remain on disk and can be reopened with read_image: " + ", ".join(older_paths)
+    return {"role": "user", "_pinned_images": True, "_upload_names": pinned_names,
+            "content": [{"type": "text", "text": note}] + parts}
 
 
 def _render_for_summary(msgs):
@@ -2307,76 +2526,122 @@ def _render_for_summary(msgs):
     return "\n\n".join(parts)
 
 
-def compact_conv(c, force=False):
+def compact_conv(c, force=False, mid_turn=False):
     """Replace older turns in c["messages"] with a model-written handoff summary.
-    Keeps the newest COMPACT_KEEP_TURNS user turns verbatim and never splits an assistant
-    tool_calls message from its tool results (cuts only at user-message boundaries).
-    c["display"] (UI scrollback) is kept and gets a divider note. Caller must ensure the chat is idle
-    or is the thread running the turn. Returns a result dict."""
+    Compacts by token budget down to ~45% of compact_threshold(), keeping whole user turns verbatim,
+    never splitting an assistant tool_calls message from its tool results, and reattaching the latest
+    user uploads as real images in stable order without duplicates. Cancellable via Stop."""
     msgs = c["messages"]
-    starts = _turn_starts(msgs)
-    if len(starts) <= COMPACT_KEEP_TURNS:
+    starts = _real_turn_starts(msgs)
+    min_keep = 1 if mid_turn else 2
+    if len(starts) <= min_keep:
         return {"ok": False, "compacted": False, "reason": "nothing old enough to compact (%d user turns)" % len(starts)}
-    cut = starts[-COMPACT_KEEP_TURNS]
-    # never start the kept part in the middle of a tool exchange: cut is a user message, so fine
+    thresh = compact_threshold()
+    target = int(thresh * 0.45)
+    # Walk backward across whole real user turns, keeping at least min_keep turns and up to target tokens.
+    kept_tokens = 0
+    cut = starts[-min_keep]
+    if force:
+        cut = starts[-min_keep]
+    else:
+        for k in range(len(starts) - 1, -1, -1):
+            s = starts[k]
+            e = starts[k + 1] if k + 1 < len(starts) else len(msgs)
+            t = sum(est_tokens(m) for m in msgs[s:e])
+            turns_kept = len(starts) - k
+            if turns_kept <= min_keep:
+                kept_tokens += t
+                cut = s
+                continue
+            if kept_tokens + t > target:
+                break
+            kept_tokens += t
+            cut = s
     older, recent = msgs[:cut], msgs[cut:]
     if not older:
         return {"ok": False, "compacted": False, "reason": "nothing to compact"}
+    # Avoid pointless re-compaction if older only has a summary/pinned images or negligible tokens.
+    older_real = [m for m in older if not m.get("_pinned_images") and not (m.get("role") == "user" and isinstance(m.get("content"), str) and m["content"].startswith(COMPACT_MARK))]
+    older_tokens = sum(est_tokens(m) for m in older_real)
+    if not older_real or (not force and older_tokens < max(3000, int(thresh * 0.12))):
+        return {"ok": False, "compacted": False, "reason": "older turns too small to compact (%d est tokens)" % older_tokens}
     before = len(msgs)
     transcript = _render_for_summary(older)
     if len(transcript) > 240000:
         transcript = transcript[:120000] + "\n\n[...middle omitted...]\n\n" + transcript[-120000:]
     req = [
         {"role": "system", "content": "You write concise handoff summaries of earlier conversation turns for an assistant that will continue the work. "
-                                      "Preserve decisions made, file paths, commands run and their outcomes, configuration values, and exact current state and open tasks. "
+                                      "Preserve decisions made, file paths, commands run and their outcomes, configuration values, and exact current state. "
+                                      "If any task was stopped or cancelled by the admin (e.g. '[Task stopped by the admin...]' or 'Not run: stopped by the user'), "
+                                      "explicitly list it under 'Cancelled / Stopped Tasks (do NOT resume unless asked)' and NEVER list it under Open Tasks or as the immediate ask. "
                                       "Plain text, no preamble."},
         {"role": "user", "content": "Summarize these earlier turns into a handoff block:\n\n" + transcript},
     ]
     try:
-        resp, _ = call_model(req, None, None, timeout=600, cache_prompt=False, max_tokens=1024)
+        resp, _ = call_model(req, None, c, timeout=600, cache_prompt=False, max_tokens=1024, stream=False, track_usage=False)
         summary = (resp["choices"][0]["message"].get("content") or "")
         summary = re.sub(r"<think>.*?</think>", "", summary, flags=re.S).strip()
     except Exception as e:
+        if _stopped(c):
+            log("compaction cancelled by stop for chat %s" % c.get("id"))
+            raise
         log("compaction summary failed for chat %s: %r" % (c.get("id"), e))
         return {"ok": False, "compacted": False, "reason": "summary failed: %s" % e}
     if not summary:
         return {"ok": False, "compacted": False, "reason": "empty summary"}
+    pinned_msg = _build_pinned_uploads_msg(c, recent)
     with LOCK:
-        # messages may have grown while summarizing only if another thread appended; refuse in that case
+        if _stopped(c):
+            raise RuntimeError("stopped")
         if c["messages"] is not msgs and len(c["messages"]) != before:
             return {"ok": False, "compacted": False, "reason": "chat changed during compaction"}
-        c["messages"] = [{"role": "user", "content": COMPACT_MARK + "\n" + summary}] + recent
+        new_msgs = [{"role": "user", "content": COMPACT_MARK + "\n" + summary}]
+        if pinned_msg is not None:
+            new_msgs.append(pinned_msg)
+        new_msgs.extend(recent)
+        c["messages"] = new_msgs
         c.pop("last_prompt_tokens", None)
         c.pop("ctx_used", None)
+        c.pop("ctx_len", None)
         disp(c, "note", "Earlier turns compacted into a summary for the model (%d messages -> %d). Scrollback above is unchanged." % (before, len(c["messages"])))
         c["updated"] = now_iso()
         save_conv(c)
-    log("compacted chat %s: %d -> %d messages (force=%s)" % (c.get("id"), before, len(c["messages"]), force))
+    log("compacted chat %s: %d -> %d messages (force=%s, older_est=%d)" % (c.get("id"), before, len(c["messages"]), force, older_tokens))
     return {"ok": True, "compacted": True, "before": before, "after": len(c["messages"]), "summary_chars": len(summary)}
 
 
-def maybe_compact(c):
+def maybe_compact(c, mid_turn=False):
     try:
+        thresh = compact_threshold()
+        limit = int(thresh * 1.15) if mid_turn else thresh
         size = prompt_size(c)
-        if size < compact_threshold():
+        if size < limit:
             return
-        if len(_turn_starts(c["messages"])) <= COMPACT_KEEP_TURNS:
+        if mid_turn:
+            _cap_tool_screenshots(c, keep=1)
+            size = prompt_size(c)
+            if size < limit:
+                return
+        min_keep = 1 if mid_turn else 2
+        if len(_real_turn_starts(c["messages"])) <= min_keep:
             return
-        log("auto-compacting chat %s: prompt size %d >= %d" % (c.get("id"), size, compact_threshold()))
+        log("auto-compacting chat %s: prompt size %d >= %d (mid_turn=%s)" % (c.get("id"), size, limit, mid_turn))
         c["status"] = "compacting earlier turns"
-        compact_conv(c)
+        compact_conv(c, mid_turn=mid_turn)
     except Exception as e:
+        if _stopped(c):
+            raise
         log("auto-compaction skipped: %r" % e)
 
 
 def agent_loop(c, steps_done=0, t0=None):
-    if steps_done == 0:
-        maybe_compact(c)
     TURN_CANCEL.c = c.get("cancel")
     t0 = t0 or time.time()
     tools = tool_specs()
     _paused = False
     try:
+        if steps_done == 0:
+            maybe_compact(c)
         while True:
             if c.get("loop_stop"):
                 why = c.pop("loop_stop")
@@ -2402,7 +2667,7 @@ def agent_loop(c, steps_done=0, t0=None):
                     c.pop("loop_stop", None)
             if c.get("stop"):
                 disp(c, "note", "Stopped.")
-                fix_dangling(c, "Not run: stopped by the user.")
+                _record_stop_in_history(c)
                 break
             if steps_done >= CFG["max_steps"] or time.time() - t0 > CFG["time_budget_s"]:
                 c["status"] = "wrapping up"
@@ -2413,6 +2678,8 @@ def agent_loop(c, steps_done=0, t0=None):
                 c["messages"].append({"role": "assistant", "content": txt})
                 disp(c, "assistant", (txt or "(no answer)") + "\n\n(Stopped at the step/time limit.)")
                 break
+            if steps_done > 0:
+                maybe_compact(c, mid_turn=True)
             steps_done += 1
             c["status"] = "thinking (step %d)" % steps_done
             resp, ep = call_model(build_context(c), tools, c)
@@ -2458,7 +2725,7 @@ def agent_loop(c, steps_done=0, t0=None):
     except Exception as e:
         if c.get("stop"):
             disp(c, "note", "Stopped.")
-            fix_dangling(c, "Not run: stopped by the user.")
+            _record_stop_in_history(c)
         else:
             disp(c, "error", "Error: %s" % e)
             fix_dangling(c, "Not run: the turn failed.")
@@ -2667,49 +2934,249 @@ def stop_grok_on_supervisor(c):
     log("stop requested during Grok turn in chat %s; its reply will be discarded" % c.get("id"))
 
 
-ATTACH_DIR = os.path.join(DATA_DIR, "attachments")
-
-
 def save_attachments(images):
-    """Save pasted/attached images (data URLs) locally and OCR them. Returns (text to append, saved paths)."""
+    """Save pasted/attached images (data URLs) into ATTACH_DIR.
+    When vision is available, send the real image with no OCR text; OCR is fallback only."""
     if not images:
         return "", []
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("computer_mcp_ocr", MCP_SERVER)
-    ocr = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(ocr)
+    vis = vision_ok()
+    ocr = None
+    if not vis and not IS_WIN and os.path.isfile(MCP_SERVER):
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("computer_mcp_ocr", MCP_SERVER)
+            ocr = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(ocr)
+        except Exception as e:
+            log("OCR fallback load failed: %r" % e)
+            ocr = None
     private_dir(ATTACH_DIR)
     parts = []
     saved = []
+    stamp = datetime.datetime.now().strftime("attach-%Y%m%d-%H%M%S")
     for k, img in enumerate(images[:4]):
         try:
             data = img.get("data", "") if isinstance(img, dict) else str(img)
+            header = ""
             if "," in data[:100]:
-                data = data.split(",", 1)[1]
+                header, data = data.split(",", 1)
             raw = base64.b64decode(data)
             if len(raw) > 25 * 1024 * 1024:
                 parts.append("[Attached image %d was too large (over 25 MB) and was skipped.]" % (k + 1))
                 continue
-            import io
-            from PIL import Image
-            im = Image.open(io.BytesIO(raw))
-            im.load()
-            name = datetime.datetime.now().strftime("attach-%Y%m%d-%H%M%S") + "-%d.png" % (k + 1)
-            path = os.path.join(ATTACH_DIR, name)
-            im.convert("RGBA" if im.mode in ("RGBA", "LA", "P") else "RGB").save(path)
+            w = h = 0
+            try:
+                import io
+                from PIL import Image
+                im = Image.open(io.BytesIO(raw))
+                im.load()
+                w, h = im.size
+                name = "%s-%d.png" % (stamp, k + 1)
+                path = os.path.join(ATTACH_DIR, name)
+                im.convert("RGBA" if im.mode in ("RGBA", "LA", "P") else "RGB").save(path)
+            except Exception:
+                ext = "jpg" if "jpeg" in header.lower() else ("webp" if "webp" in header.lower() else ("gif" if "gif" in header.lower() else "png"))
+                name = "%s-%d.%s" % (stamp, k + 1, ext)
+                path = os.path.join(ATTACH_DIR, name)
+                with open(path, "wb") as f:
+                    f.write(raw)
             if not IS_WIN:
-                os.chmod(path, 0o600)
-            saved.append(path)
-            parts.append("[Attached image %d: %s (%dx%d px)]%s" % (k + 1, path, im.size[0], im.size[1], ocr.ocr_block(path)))
+                try:
+                    os.chmod(path, 0o600)
+                except OSError:
+                    pass
+            saved.append({"name": name, "path": path, "url": "/attachments/" + name, "w": w, "h": h})
+            if not vis:
+                ocr_txt = ocr.ocr_block(path) if ocr is not None else ""
+                dims = " (%dx%d px)" % (w, h) if (w and h) else ""
+                parts.append("[Attached image %d: %s%s]%s" % (k + 1, path, dims, ocr_txt))
         except Exception as e:
             parts.append("[Attached image %d could not be read: %s]" % (k + 1, e))
     return (("\n\n" + "\n\n".join(parts)) if parts else ""), saved
 
 
-def start_turn(c, text, images=None):
+# 2026-12-26 (/que 1001): "@grok ..." or "/grok ..." at the start of a message goes straight to Grok,
+# skipping local Qwen. Case-insensitive; the callout and the punctuation right after it are stripped.
+# Synapse has no Grok sign-in of its own, so the prompt is sent as "/grok <prompt>" to Supervisor Chat on
+# CT 107 (https://192.168.99.3:8099/api/chat), which runs the Grok Build CLI. The Legion is a trusted
+# desktop peer there, so no password or token is needed; the console's certificate is checked against the
+# pin NeuroGrid already keeps.
+GROK_CALLOUT = re.compile(r"^\s*[@/]grok\b[\s,:;.!?\-]*", re.I)
+GROK_SUP_URL = os.environ.get("SYNAPSE_SUPERVISOR_URL", "https://192.168.99.3:8099")
+GROK_SUP_CERTS = [p for p in (
+    os.environ.get("SYNAPSE_SUPERVISOR_CERT", ""),
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "supervisor-cert.pem"),
+    os.path.join(DATA_DIR, "supervisor-cert.pem"),
+    os.path.expanduser("~/.config/neurogrid-tim/supervisor-cert.pem"),
+) if p]
+
+
+def grok_sup_cert():
+    """Pinned Supervisor Chat certificate (self-signed CN=lab-supervisor), or None."""
+    return next((p for p in GROK_SUP_CERTS if os.path.exists(p)), None)
+
+
+# 2026-12-26 (/que 1005 TIM-111): shared Qwen training traces + RAG. Synapse sends its finished local turns to
+# Supervisor Chat on CT 107 (POST /api/train/trace, trusted Legion desktop IP, pinned cert) and asks it for RAG
+# context (POST /api/rag/query). Both are best-effort with short timeouts and never block or break a turn.
+TRAIN_SOURCE = "synapse"
+
+
+def _sup_json(path, payload, timeout):
+    import ssl
+    pin = grok_sup_cert()
+    ctx = ssl.create_default_context(cafile=pin) if pin else ssl.create_default_context()
+    req = urllib.request.Request(GROK_SUP_URL.rstrip("/") + path, data=json.dumps(payload).encode(),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def train_trace(conv_id, model, prompt, response, tools=None, seconds=0.0, distill=False):
+    """Fire-and-forget trace submission."""
+    def work():
+        try:
+            _sup_json("/api/train/trace", {"source": TRAIN_SOURCE, "conv_id": str(conv_id or ""), "model": model,
+                                           "prompt": prompt or "", "response": response or "", "tools": list(tools or []),
+                                           "seconds": round(float(seconds or 0), 2), "is_grok_distill": bool(distill)}, 3)
+        except Exception:
+            pass
+    try:
+        if (prompt or "").strip() and (response or "").strip():
+            threading.Thread(target=work, daemon=True, name="train-trace").start()
+    except Exception:
+        pass
+
+
+def rag_context(c, message):
+    """Compact RAG context for this user message (cached per turn on the conversation), "" on any failure."""
+    try:
+        msg = (message or "").strip()
+        if len(msg) < 12 or msg.startswith("/"):
+            return ""
+        cache = c.get("_rag") if isinstance(c, dict) else None
+        if cache and cache[0] == msg and time.time() - cache[1] < 900:
+            return cache[2]
+        out = ""
+        try:
+            out = str(_sup_json("/api/rag/query", {"query": msg[:2000], "k": 3}, 3.5).get("context") or "")[:1400]
+        except Exception:
+            out = ""
+        if isinstance(c, dict):
+            c["_rag"] = (msg, time.time(), out)
+        return out
+    except Exception:
+        return ""
+
+
+def _turn_texts(c):
+    """(prompt, response, tools) of the latest turn in a Synapse conversation."""
+    msgs = c.get("messages") or []
+    start = None
+    for i in range(len(msgs) - 1, -1, -1):
+        if msgs[i].get("role") == "user" and not msgs[i].get("_steer"):
+            start = i
+            break
+    if start is None:
+        return "", "", []
+    u = msgs[start].get("content")
+    if isinstance(u, list):
+        prompt = " ".join(str(x.get("text", "")) for x in u if isinstance(x, dict) and x.get("type") == "text")
+    else:
+        prompt = str(u or "")
+    tools, response = [], ""
+    for m in msgs[start + 1:]:
+        if m.get("role") == "assistant":
+            for tc in m.get("tool_calls") or []:
+                tools.append(((tc.get("function") or {}).get("name")) or "")
+            if (m.get("content") or "").strip() and not m.get("tool_calls"):
+                response = m["content"].strip()
+    return prompt.strip(), response, [t for t in tools if t]
+
+
+def grok_callout(message):
+    """The prompt after a leading @grok or /grok (empty string if nothing follows), or None."""
+    m = GROK_CALLOUT.match(message or "")
+    return None if not m else message[m.end():].strip()
+
+
+def ask_grok_via_supervisor(c, prompt):
+    import ssl
+    conv = c.get("grok_conv")
+    if not conv:
+        conv = c["grok_conv"] = str(__import__("uuid").uuid4())
+    pin = grok_sup_cert()
+    ctx = ssl.create_default_context(cafile=pin) if pin else ssl.create_default_context()
+    data = json.dumps({"conversation": conv, "message": "/grok " + prompt, "trace_source": TRAIN_SOURCE}).encode()
+    req = urllib.request.Request(GROK_SUP_URL.rstrip("/") + "/api/chat", data=data,
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=900, context=ctx) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def grok_turn(c, prompt):
+    TURN_CANCEL.c = c.get("cancel")
+    c["grok_active"] = True
+    t0 = time.time()
+    try:
+        if not prompt:
+            disp(c, "note", "grok: put what you want to ask after @grok, e.g. \"@grok explain this error\".")
+            return
+        c["status"] = "asking Grok"
+        log("@grok callout in chat %s: routing to Grok via Supervisor Chat" % c.get("id"))
+        res = ask_grok_via_supervisor(c, prompt)
+        if c.get("stop") or res.get("stopped"):
+            disp(c, "note", "Stopped.")
+        elif res.get("error"):
+            disp(c, "error", "Grok: %s" % res["error"], model="grok")
+        else:
+            reply = (res.get("reply") or "").strip() or "(no reply)"
+            c["messages"].append({"role": "assistant", "content": reply})
+            disp(c, "assistant", reply, model=res.get("model") or "grok")
+            disp(c, "note", "grok · %.1f s" % (time.time() - t0))
+    except Exception as e:
+        if c.get("stop"):
+            disp(c, "note", "Stopped.")
+        else:
+            disp(c, "error", "Grok (via Supervisor Chat) failed: %s" % e, model="grok")
+            log("grok callout error: %r" % e)
+    finally:
+        c["grok_active"] = False
+        with LOCK:
+            again = False
+            handled, _ = _after_turn(c)
+            if handled is False:
+                pass
+            elif drain_steer(c):
+                again = True
+                c["busy"] = True
+                c["stop"] = False
+                c["status"] = "thinking"
+            else:
+                c["busy"] = False
+                c["status"] = ""
+                c["stop"] = False
+            c["updated"] = now_iso()
+            save_conv(c)
+            if again:
+                threading.Thread(target=agent_loop, args=(c,), daemon=True).start()
+
+
+def stop_grok_on_supervisor(c):
+    """Stop was pressed during a Grok turn. Supervisor Chat has no cancel call from Synapse, so the
+    reply is simply discarded when it arrives (grok_turn checks c["stop"])."""
+    log("stop requested during Grok turn in chat %s; its reply will be discarded" % c.get("id"))
+
+def start_turn(c, text, images=None, display_text=None):
     fix_dangling(c, "Not run.")
-    c["messages"].append({"role": "user", "content": user_content(text, images or [])})
-    disp(c, "user", text)
+    unames = _record_uploads(c, images or [])
+    um = {"role": "user", "content": user_content(text, images or [])}
+    if unames:
+        um["_upload_names"] = unames
+    c["messages"].append(um)
+    dtext = text if display_text is None else display_text
+    dimgs = _disp_images(images)
+    disp(c, "user", dtext, **({"images": dimgs} if dimgs else {}))
     if c["title"] == "New chat":
         c["title"] = text.strip().splitlines()[0][:60] or "Chat"
     c["busy"] = True
@@ -2896,10 +3363,18 @@ details.acts summary:before{content:"\25B8";font-size:11px}details.acts[open] su
 #sresult.bad{color:#f08a80}
 .sactions{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
 .shint{font-size:12.5px;color:var(--muted)}
+#cctl{display:flex;align-items:center;gap:5px;font-size:12px;color:var(--muted)}
+#cctl input[type=range]{width:78px;accent-color:var(--accent);cursor:pointer}
+#cctl input[type=number]{width:48px;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:6px;padding:2px 5px;font:inherit;font-size:12px;text-align:right}
+.uthumbs{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+.uthumbs img{max-width:180px;max-height:130px;border-radius:8px;border:1px solid var(--line);cursor:zoom-in;display:block;object-fit:cover}
+#lightbox{position:fixed;inset:0;background:rgba(0,0,0,.88);display:none;align-items:center;justify-content:center;z-index:99;padding:20px;cursor:zoom-out}
+#lightbox.open{display:flex}
+#lightbox img{max-width:95vw;max-height:92vh;border-radius:10px;box-shadow:0 8px 36px rgba(0,0,0,.7)}
 </style></head><body>
 <div id="side"><div class="brand"><span class="dot"></span>Synapse</div><button id="newbtn" onclick="newChat()">+ New chat</button><div id="list"></div><div class="sidefoot" id="host"></div></div>
-<div id="main"><div id="hdr"><span id="title"></span><span class="hdrright"><span id="meter" title="Context used by this chat"><span class="ring"></span><span id="mtxt">Context</span></span><label title="On: commands and file writes run without asking. Off: Approve/Decline cards come back. Secret locations stay blocked either way."><input type="checkbox" id="auto" onchange="setAuto(this.checked)"> Run on its own</label><button id="compactbtn" onclick="compactChat()" title="Compact earlier turns of this chat into a summary for the model; the visible scrollback stays">Compact</button><button id="notesbtn" onclick="toggleNotes()" title="Dictate, record audio notes, and open saved notes">&#127908; Dictate / Notes</button><button id="modelbtn" onclick="openModelSettings()" title="Choose a local LLM or cloud API provider, model and API key">Model / API</button><span id="model" onclick="openModelSettings()" title="Active provider and model"></span></span></div>
-<div id="chat"><div class="wrap" id="wrap"></div></div>
+<div id="main"><div id="hdr"><span id="title"></span><span class="hdrright"><span id="meter" title="Context used by this chat"><span class="ring"></span><span id="mtxt">Context</span></span><span id="cctl" title="Auto-compact threshold (32k-160k tokens)"><input type="range" id="cslider" min="32000" max="160000" step="8000" value="96000" oninput="syncCompact(this.value,false)" onchange="syncCompact(this.value,true)"><input type="number" id="cnum" min="32" max="160" step="8" value="96" onchange="syncCompact(Number(this.value)*1000,true)"><span>k</span></span><label title="On: commands and file writes run without asking. Off: Approve/Decline cards come back. Secret locations stay blocked either way."><input type="checkbox" id="auto" onchange="setAuto(this.checked)"> Run on its own</label><button id="compactbtn" onclick="compactChat()" title="Compact earlier turns of this chat into a summary for the model; the visible scrollback stays">Compact</button><button id="notesbtn" onclick="toggleNotes()" title="Dictate, record audio notes, and open saved notes">&#127908; Dictate / Notes</button><button id="modelbtn" onclick="openModelSettings()" title="Choose a local LLM or cloud API provider, model and API key">Model / API</button><span id="model" onclick="openModelSettings()" title="Active provider and model"></span></span></div>
+<div id="chat"><div class="wrap" id="wrap"></div></div><div id="lightbox" onclick="closeImg()"><img id="lbimg" alt="enlarged"></div>
 <div id="composer"><div id="attach"></div><div id="cbox"><textarea id="t" rows="1" placeholder="Message the local agent (paste or drop an image to attach it)"></textarea><button class="cbtn" id="mic" onclick="toggleChatMic()" title="Dictate into the message box (click again to stop)" aria-label="Dictate">&#127908;</button><button class="cbtn" id="clip" onclick="E('filepick').click()" title="Attach an image">&#128206;</button><input type="file" id="filepick" accept="image/*" multiple style="display:none" onchange="addFiles(this.files);this.value=''"><button class="cbtn" id="stop" onclick="stopTurn()" title="Stop the current task">&#9632;</button><button class="cbtn" id="send" onclick="send()" title="Send">&#8593;</button></div><div id="interim"></div><div id="hint"></div></div></div>
 <div id="rdrawer"><div class="rz" id="rrz"></div><div class="rbar"><b id="rtitle"></b><button class="nbtn" onclick="rdFull()">Full screen</button><a class="nbtn" id="rnew" href="#" target="_blank" rel="noopener">Open in browser tab</a><button class="nbtn" onclick="closeRender()">Close</button></div><iframe id="rframe" sandbox="allow-scripts allow-popups allow-forms" title="Rendered page"></iframe></div>
 <div id="ndrawer" role="dialog" aria-label="Dictate and notes">
@@ -2961,7 +3436,7 @@ function render(d){const items=d.display;let h="",acts=[],ai=0;
   if(m.role==="tool"||m.role==="approval"){acts.push(m);continue}
   flush();
   if(m.role==="render"){const u=String(m.url||"");if(/^\/renders\/[a-z0-9\-]+\.html$/.test(u)){h+='<div class="rcard"><div class="rh"><span class="rt">&#128444; '+esc(m.text)+'</span><button onclick="previewRender(\''+u+'\',this)" data-t="'+esc(m.text)+'">Preview</button><button onclick="openDrawer(\''+u+'\',this.dataset.t)" data-t="'+esc(m.text)+'">Open in side panel</button><a class="rbtn" href="'+u+'" target="_blank" rel="noopener">Open in browser tab</a>'+(m.description?'<span class="rd">'+esc(m.description)+'</span>':"")+'</div></div>'}continue}
-  if(m.role==="user"){h+='<div class="row u"><div><div class="bub'+(m.queued?" queued":"")+'">'+esc(m.text).replace(/\n/g,"<br>")+'</div>'+(m.queued?'<span class="qtag">Received &middot; picked up at the next step</span>':"")+'</div></div>'}
+  if(m.role==="user"){const imgs=(m.images||[]).filter(im=>im&&/^\/attachments\/attach-[0-9]{8}-[0-9]{6}-[0-9]+\.(?:png|jpe?g|webp|gif)$/.test(String(im.url||"")));const th=imgs.length?'<div class="uthumbs">'+imgs.map(im=>'<img src="'+esc(im.url)+'" alt="attachment" onclick="openImg(this.src)">').join("")+'</div>':"";const tx=m.text?'<div>'+esc(m.text).replace(/\n/g,"<br>")+'</div>':"";h+='<div class="row u"><div><div class="bub'+(m.queued?" queued":"")+'">'+tx+th+'</div>'+(m.queued?'<span class="qtag">Received &middot; picked up at the next step</span>':"")+'</div></div>'}
   else if(m.role==="assistant"||m.role==="assistant_partial"){h+='<div class="row"><div class="a'+(m.role==="assistant_partial"?" partial":"")+'">'+md(m.text)+(m.role==="assistant"?'<div><button class="speakbtn" onclick="readAloud(this)">&#128266; Read aloud</button></div>':"")+'</div></div>'}
   else{h+='<div class="sysline'+(m.role==="error"?" err":"")+'">'+esc(m.text)+'</div>'}}
  flush();
@@ -2973,7 +3448,12 @@ function setMeter(x){const m=E("meter");if(!x||!x.limit){return}const p=Math.min
  m.querySelector(".ring").style.background="conic-gradient("+(p>90?"#e05a5a":p>70?"#e0a43a":"#4f8cff")+" "+(p*3.6).toFixed(1)+"deg,#2e2e36 0)";
  E("mtxt").textContent=fmt(x.used)+" / "+fmt(x.limit)+" tokens \u00b7 "+fmt(Math.max(0,x.limit-x.used))+" left";
  m.title="Context for this chat: "+fmt(x.used)+" used of "+fmt(x.limit)+" tokens ("+p.toFixed(1)+"%), "+fmt(Math.max(0,x.limit-x.used))+" left. "+(x.exact?"Measured by Qwen on the last request.":"Estimated.")+(x.server?" Qwen server context: "+fmt(x.server)+".":"")+(x.trimmed?" Older turns beyond the limit are left out of what Qwen sees.":"")}
-async function refreshList(){const d=await api("/api/chats");E("host").textContent=d.host+" | "+d.os;E("model").textContent=d.model;if(typeof d.auto_approve==="boolean"&&document.activeElement!==E("auto"))E("auto").checked=d.auto_approve;
+let visionOk=true,compactSaveT=null;
+function openImg(src){E("lbimg").src=src;E("lightbox").classList.add("open")}
+function closeImg(){E("lightbox").classList.remove("open");E("lbimg").src=""}
+document.addEventListener("keydown",function(e){if(e.key==="Escape")closeImg()});
+function syncCompact(val,save){const v=Math.max(32000,Math.min(160000,Math.round(Number(val||96000)/1000)*1000));E("cslider").value=String(v);E("cnum").value=String(Math.round(v/1000));if(save){clearTimeout(compactSaveT);compactSaveT=setTimeout(async function(){await api("/api/settings",{compact_threshold_tokens:v})},120)}}
+async function refreshList(){const d=await api("/api/chats");E("host").textContent=d.host+" | "+d.os;E("model").textContent=d.model;if(typeof d.vision==="boolean")visionOk=d.vision;if(typeof d.auto_approve==="boolean"&&document.activeElement!==E("auto"))E("auto").checked=d.auto_approve;if(typeof d.compact_threshold_tokens==="number"&&document.activeElement!==E("cslider")&&document.activeElement!==E("cnum")){E("cslider").value=String(d.compact_threshold_tokens);E("cnum").value=String(Math.round(d.compact_threshold_tokens/1000))}
  E("list").innerHTML=d.chats.map(function(c){return '<div class="ci '+(c.id===cur?"sel":"")+'" onclick="open_(\''+c.id+'\')"><span style="min-width:0"><span class="tt" style="display:block">'+esc(c.title)+'</span><small>'+esc(c.updated)+(c.busy?" &middot; working":"")+(c.pending?" &middot; needs approval":"")+'</small></span><span class="x" onclick="event.stopPropagation();del(\''+c.id+'\')" title="Delete chat">&#10005;</span></div>'}).join("");
  const me=d.chats.find(c=>c.id===cur);E("title").textContent=me?me.title:""}
 function remember(id){try{if(id)localStorage.setItem("syn_cur",id);else localStorage.removeItem("syn_cur")}catch(e){}}
@@ -3000,7 +3480,7 @@ function paintLive(d){const w=E("wrap");let el=document.getElementById("livestre
 let liveTick=false;setInterval(async function(){if(!busy||!cur||liveTick)return;liveTick=true;try{await refresh()}catch(e){}liveTick=false},350);
 function grow(){const t=E("t");t.style.height="auto";t.style.height=Math.min(t.scrollHeight,220)+"px"}
 let pendingImgs=[];
-function renderAttach(){E("attach").innerHTML=pendingImgs.map(function(im,i){return '<span class="att"><img src="'+im+'" alt="attachment"><a onclick="pendingImgs.splice('+i+',1);renderAttach()" title="Remove">&#10005;</a></span>'}).join("")+(pendingImgs.length?'<small>Image text is read with OCR and sent to the agent.</small>':"")}
+function renderAttach(){E("attach").innerHTML=pendingImgs.map(function(im,i){return '<span class="att"><img src="'+im+'" alt="attachment"><a onclick="pendingImgs.splice('+i+',1);renderAttach()" title="Remove">&#10005;</a></span>'}).join("")+(pendingImgs.length?(visionOk?'<small>Image will be sent directly to the agent.</small>':'<small>Vision unavailable; image text will be read with OCR.</small>'):"")}
 function addFiles(files){for(const f of files){if(!f.type.startsWith("image/"))continue;const rd=new FileReader();rd.onload=function(){if(pendingImgs.length<4){pendingImgs.push(rd.result);renderAttach()}};rd.readAsDataURL(f)}}
 document.addEventListener("paste",function(e){const fs=[];for(const it of (e.clipboardData||{}).items||[]){if(it.kind==="file"&&it.type.startsWith("image/"))fs.push(it.getAsFile())}if(fs.length){e.preventDefault();addFiles(fs)}});
 document.addEventListener("dragover",function(e){e.preventDefault()});
@@ -3316,7 +3796,8 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(body, (bytes, bytearray)):
             body = json.dumps(body, ensure_ascii=False).encode("utf-8") if ctype == "application/json" else body.encode("utf-8")
         self.send_response(code)
-        self.send_header("Content-Type", ctype + "; charset=utf-8")
+        ct = ctype if ctype.startswith(("image/", "audio/", "application/octet-stream")) else (ctype + "; charset=utf-8")
+        self.send_header("Content-Type", ct)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Frame-Options", frame)
@@ -3326,6 +3807,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self._local_ok():
             return self._send(403, {"error": "local only"})
+        if synapse_browser and not synapse_browser.client_allowed(self):
+            return self._send(403, {"error": "this Synapse belongs to another Windows account"})
         u = urlparse(self.path)
         if u.path == "/":
             return self._send(200, PAGE, "text/html")
@@ -3335,6 +3818,15 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(200, f.read(), "image/png")
             except OSError:
                 return self._send(404, {"error": "no icon"})
+        if u.path.startswith("/attachments/"):
+            name = urllib.parse.unquote(u.path[len("/attachments/"):])
+            fp = _resolve_attachment(name)
+            if not fp:
+                return self._send(404, {"error": "no such attachment"})
+            ext = os.path.splitext(fp)[1].lower()
+            ct = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}.get(ext, "application/octet-stream")
+            with open(fp, "rb") as f:
+                return self._send(200, f.read(), ct)
         if u.path == "/api/health":
             return self._send(200, {"ok": True, "pid": os.getpid(), "version": VERSION})
         if u.path == "/api/speech":
@@ -3365,6 +3857,7 @@ class Handler(BaseHTTPRequestHandler):
                 chats = sorted(CONVS.values(), key=lambda c: c["updated"], reverse=True)
                 return self._send(200, {"host": socket.gethostname(), "os": platform.system() + " " + platform.release(),
                                         "model": synapse_providers.model_label(CFG), "auto_approve": auto_approve_on(),
+                                        "compact_threshold_tokens": compact_threshold(), "vision": vision_ok(),
                                         "chats": [{"id": c["id"], "title": c["title"], "updated": c["updated"].replace("T", " ")[:16],
                                                    "pending": bool(c.get("pending")), "busy": bool(c["busy"])} for c in chats if c["display"]]})
         if u.path == "/api/chat" or u.path.startswith("/api/chats/"):
@@ -3386,8 +3879,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._local_ok():
             return self._send(403, {"error": "local only"})
+        if synapse_browser and not synapse_browser.client_allowed(self):
+            return self._send(403, {"error": "this Synapse belongs to another Windows account"})
         n = int(self.headers.get("Content-Length") or 0)
         path = self.path.split("?")[0]
+        if synapse_browser and path.startswith("/api/browser/"):
+            if synapse_browser.handle_post(self, path, n):
+                return
         if path == "/api/stt":
             if n <= 0 or n > 50 * 1024 * 1024:
                 if n > 0:
@@ -3495,13 +3993,15 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/settings":
                 if "auto_approve" in body:
                     set_auto_approve(bool(body.get("auto_approve")))
+                if "compact_threshold_tokens" in body:
+                    set_compact_threshold(body.get("compact_threshold_tokens"))
                 if any(k in body for k in synapse_providers.SETTING_KEYS) or body.get("clear_api_key"):
                     err = save_provider_settings(body)
                     if err:
                         return self._send(400, {"ok": False, "error": err})
                     log("model provider settings updated: %s" % synapse_providers.model_label(CFG))
                 out = synapse_providers.public_settings(CFG)
-                out.update({"ok": True, "auto_approve": auto_approve_on()})
+                out.update({"ok": True, "auto_approve": auto_approve_on(), "compact_threshold_tokens": compact_threshold()})
                 return self._send(200, out)
             if path == "/api/delete":
                 if body.get("id"):
@@ -3518,12 +4018,16 @@ class Handler(BaseHTTPRequestHandler):
                 if not text and not images:
                     return self._send(400, {"error": "empty"})
                 paths = []
+                disp_text = text
                 if images:
                     extra, paths = save_attachments(images)
                     text = (text or "Look at the attached image(s).") + extra
+                    if extra:
+                        disp_text = (disp_text + extra).strip()
+                dimgs = _disp_images(paths)
                 st = stopctl.parse_stop(text) if not images else None
                 if st is not None and (c["busy"] or c.get("pending")):
-                    disp(c, "user", text)
+                    disp(c, "user", disp_text)
                     was = request_stop(c, st, "message")
                     note = ("Stopping the current task and starting the new request." if st["prompt"] else
                             "Stopping the current task and starting the next queued message." if st["next"] else
@@ -3534,21 +4038,31 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(200, {"ok": True, "queued": False, "stopped": True})
                 if st is not None and st["prompt"]:
                     text = st["prompt"]
+                    disp_text = text
                 elif st is not None:
-                    disp(c, "user", text)
+                    disp(c, "user", disp_text)
                     disp(c, "note", "Nothing is running in this chat.")
                     save_conv(c)
                     return self._send(200, {"ok": True, "queued": False})
+                if (c["busy"] or c.get("pending")) and c.get("stop"):
+                    # A stop is currently unwinding: start this message as a fresh replacement turn once the stop finishes.
+                    c["after_stop"] = {"prompt": text, "images": paths, "display_text": disp_text}
+                    c["stopped_turn"] = True
+                    disp(c, "user", disp_text, **({"images": dimgs} if dimgs else {}))
+                    c["updated"] = now_iso()
+                    save_conv(c)
+                    log("scheduled fresh turn after unwinding stop for chat %s" % c["id"])
+                    return self._send(200, {"ok": True, "queued": False, "after_stop": True})
                 if c["busy"] or c.get("pending"):
                     c.setdefault("steer", []).append({"text": text, "images": paths} if paths else text)
-                    disp(c, "user", text, queued=True)
+                    disp(c, "user", disp_text, queued=True, **({"images": dimgs} if dimgs else {}))
                     if c["title"] == "New chat":
-                        c["title"] = text.splitlines()[0][:60] or "Chat"
+                        c["title"] = (disp_text or "Image").splitlines()[0][:60] or "Chat"
                     c["updated"] = now_iso()
                     save_conv(c)
                     log("queued mid-task message for chat %s" % c["id"])
                     return self._send(200, {"ok": True, "queued": True})
-                start_turn(c, text, paths)
+                start_turn(c, text, paths, display_text=disp_text)
                 return self._send(200, {"ok": True, "queued": False})
             if path == "/api/approve":
                 if not c.get("pending"):
@@ -3595,6 +4109,7 @@ def open_ui(url):
 
 
 def main():
+    global synapse_browser
     private_dir(DATA_DIR)
     private_dir(CHAT_DIR)
     args = sys.argv[1:]
@@ -3633,6 +4148,13 @@ def main():
         except OSError as e:
             print("Cannot listen on 127.0.0.1:%d: %s" % (port, e))
             return
+        if synapse_browser:
+            try:
+                synapse_browser.init(sys.modules[__name__])
+                if not synapse_browser.enabled_for_user():
+                    synapse_browser = None
+            except Exception as e:
+                log("browser bridge init failed: %r" % e)
         log("started pid %d port %d" % (os.getpid(), port))
         if "--no-browser" not in args:
             open_ui(url)

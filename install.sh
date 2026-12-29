@@ -27,10 +27,14 @@ fi
 echo "Using Python: $PY"
 
 mkdir -p "$DEST"
-for f in local_qwen_agent.py computer_mcp.py synapse_extras.py synapse_providers.py stopctl.py qwen_tunnel.py \
+for f in local_qwen_agent.py computer_mcp.py synapse_extras.py synapse_providers.py synapse_browser.py stopctl.py qwen_tunnel.py \
          proc_owner.py speech_worker.py config.example.json LICENSE README.md synapse.png synapse.ico; do
   [ -f "$SRC/$f" ] && cp -f "$SRC/$f" "$DEST/"
 done
+if [ -d "$SRC/browser-extension" ]; then
+  rm -rf "$DEST/browser-extension"
+  cp -R "$SRC/browser-extension" "$DEST/"
+fi
 
 office_ok() { "$PY" -c 'import openpyxl, docx, pptx' >/dev/null 2>&1; }
 

@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Synapse</title>
+  <link rel="stylesheet" href="panel.css">
+</head>
+<body>
+  <header id="bar">
+    <button id="btn-selection" title="Put the text selected on the current page into the Synapse message box">Add selection</button>
+    <button id="btn-page" title="Put the current page's text, title, and URL into the Synapse message box">Add page</button>
+    <span id="spacer"></span>
+    <button id="btn-reload" title="Reload Synapse">Reload</button>
+    <button id="btn-settings" title="Synapse address">Settings</button>
+  </header>
+  <div id="settings" hidden>
+    <label for="base">Synapse address</label>
+    <div class="row">
+      <input id="base" type="text" spellcheck="false" placeholder="http://127.0.0.1:8770">
+      <button id="btn-save">Save</button>
+    </div>
+    <p class="note">Only local addresses (127.0.0.1 or localhost) are accepted.</p>
+  </div>
+  <div id="bridge">
+    <div class="row">
+      <label><input type="checkbox" id="bridge-enabled"> Browser control</label>
+      <span id="bridge-state">Not paired</span>
+    </div>
+    <div class="row" id="bridge-pair">
+      <input id="bridge-token" type="password" autocomplete="off" spellcheck="false" placeholder="Pairing token">
+      <button id="bridge-save" type="button">Pair</button>
+    </div>
+    <div id="bridge-pair-message" role="status" aria-live="polite" hidden></div>
+  </div>
+  <div id="status" hidden></div>
+  <div id="down" hidden>
+    <h1>Synapse isn't running</h1>
+    <p id="down-detail"></p>
+    <p>Start Synapse, then press Retry.</p>
+    <button id="btn-retry">Retry</button>
+  </div>
+  <iframe id="synapse" title="Synapse" allow="microphone; clipboard-read; clipboard-write" hidden></iframe>
+  <script src="common.js"></script>
+  <script src="panel.js"></script>
+</body>
+</html>
